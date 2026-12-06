@@ -1900,15 +1900,6 @@ func (s *KvrocksStore) orderedDNSAuctionRecords(ctx context.Context, ids []strin
 
 func (s *KvrocksStore) QueryDNSRecords(ctx context.Context, req models.DNSRecordsRequest, settings models.RequestSettings) ([]models.DNSRecord, *string, error) {
 	ctx = s.pinReadSnapshot(ctx)
-	if req.WalletAddress != nil && len(*req.WalletAddress) == 0 {
-		req.WalletAddress = nil
-	}
-	if req.Domain != nil && len(*req.Domain) == 0 {
-		req.Domain = nil
-	}
-	if req.Owner != nil && len(*req.Owner) == 0 {
-		req.Owner = nil
-	}
 	limReq := req.GetLimitParams()
 
 	limit, offset, err := kvrocksLimitOffset(limReq, settings)

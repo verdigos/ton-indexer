@@ -98,24 +98,9 @@ func dnsRecordAddressList(records []models.DNSRecord) []models.AccountAddress {
 }
 
 func (db *DbClient) QueryDNSRecords(req models.DNSRecordsRequest, settings models.RequestSettings) ([]models.DNSRecord, models.AddressBook, *string, error) {
-	if req.WalletAddress != nil && len(*req.WalletAddress) == 0 {
-		req.WalletAddress = nil
-	}
-	if req.Domain != nil && len(*req.Domain) == 0 {
-		req.Domain = nil
-	}
-	if req.Owner != nil && len(*req.Owner) == 0 {
-		req.Owner = nil
-	}
 	lim_req := req.GetLimitParams()
 	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
 	defer cancel_ctx()
-
-	if req.After != nil && *req.After != "" {
-		if _, err := decodeDNSAuctionCursor(*req.After); err != nil {
-			return nil, nil, nil, models.IndexError{Code: 422, Message: err.Error()}
-		}
-	}
 
 	if db.Kvrocks != nil {
 		records, nextCursor, err := db.Kvrocks.QueryDNSRecords(ctx, req, settings)

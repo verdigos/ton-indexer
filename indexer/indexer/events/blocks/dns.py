@@ -18,8 +18,6 @@ DNS_COLLECTIONS = frozenset({DNS_COLLECTION, DNS_TESTNET_COLLECTION})
 
 DNS_EDIT_CONTENT_OPCODE = 0x1a0b9d51
 
-zero_key = b'\x00' * 32
-
 
 def _is_dns_item(data: dict | NFTItem | None) -> bool:
     if data is None:

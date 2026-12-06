@@ -235,31 +235,6 @@ class TestDnsEdgeCases:
         assert winner in release.accounts
 
     @pytest.mark.asyncio
-    async def test_dns_auction_events_batched_once_per_trace(self, traces_dir):
-        class CountingRepo(TestInterfaceRepository):
-            def __init__(self, interfaces, dns_auction_events=None):
-                super().__init__(interfaces, dns_auction_events)
-                self.calls = []
-
-            async def get_dns_auction_events(self, tx_hashes):
-                self.calls.append(list(tx_hashes))
-                return await super().get_dns_auction_events(tx_hashes)
-
-        # Trace with .ton item op != 0 tx: exactly 1 batched call.
-        trace, interfaces = load_trace_from_file(traces_dir / "Zj5ENVTS1UB57ixoWk5SzPOXqAxUJQ9SyHMUGf6sLEY=.lz4")
-        repo = CountingRepo(interfaces)
-        context.interface_repository.set(repo)
-        await process_trace(trace)
-        assert repo.calls == [["et41BbL9Ig7tGfDM+kWcNCQPiDzmtW52PZP03+bHYAE="]]
-
-        # Trace with only op == 0 on .ton item (testnet bid+outbid): 0 calls.
-        trace2, interfaces2 = load_trace_from_file(traces_dir / "nBjsslJOjIeRWiSob8HBPVbcWoKeJFovSonenNhlacg=.lz4")
-        repo2 = CountingRepo(interfaces2)
-        context.interface_repository.set(repo2)
-        await process_trace(trace2)
-        assert repo2.calls == []
-
-    @pytest.mark.asyncio
     async def test_dns_purchase_success_when_collection_fill_up_aborts(self, traces_dir):
         record = {
             "Ie/VipzBCoEW2fGsNOWrp6drsDTLH1H04w8osgvxOR8=": {

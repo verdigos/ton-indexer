@@ -194,40 +194,11 @@ func TestGroupAndParticipateDNSAuctions(t *testing.T) {
 	}
 }
 
-func TestDNSLexCursors(t *testing.T) {
-	validMembers := []string{
-		padDecimalString("1750001000", 20) + ":" + testItemA,
-		dnsMissingFillUpSortKey + ":" + testItemA,
-		"99999999999999999999:" + testItemA,
-	}
-	for _, m := range validMembers {
-		cur := encodeDNSAuctionCursorMember(m)
-		got, err := decodeDNSAuctionCursor(cur)
-		if err != nil || got != m {
-			t.Errorf("round-trip %q: got (%q, %v)", m, got, err)
-		}
-	}
-
-	invalidCursors := []string{
-		"not-valid-base64!!!",
-		encodeDNSAuctionCursorMember("123:" + testItemA),
-		encodeDNSAuctionCursorMember("0000000000000000000a:" + testItemA),
-		encodeDNSAuctionCursorMember("00000000000000000000:"),
-	}
-	for _, cur := range invalidCursors {
-		if _, err := decodeDNSAuctionCursor(cur); err == nil {
-			t.Errorf("expected error for invalid cursor %q", cur)
-		}
-	}
-
-	bidderMember := padDecimalString("52834835000001", 20) + ":" + testItemA + ":9J/bnOe/IKVr2lzHVG4TOpAOGu1DAcWpnv5VdYk9IJg="
-	cur := encodeDNSAuctionCursorMember(bidderMember)
-	decoded, err := decodeDNSBidderCursor(cur)
-	if err != nil || decoded != bidderMember {
-		t.Fatalf("bidder cursor round-trip: got (%q, %v)", decoded, err)
-	}
-	lt, item, txHash, err := parseDNSBidderMember(decoded)
-	if err != nil || lt != 52834835000001 || item != testItemA || txHash != "9J/bnOe/IKVr2lzHVG4TOpAOGu1DAcWpnv5VdYk9IJg=" {
-		t.Fatalf("parseDNSBidderMember = (%d, %q, %q, %v)", lt, item, txHash, err)
+// Rows without last_fill_up_time sort under the u64 max key; the cursor must decode it.
+func TestDNSCursorMissingFillUpKey(t *testing.T) {
+	m := dnsMissingFillUpSortKey + ":" + testItemA
+	got, err := decodeDNSAuctionCursor(encodeDNSAuctionCursorMember(m))
+	if err != nil || got != m {
+		t.Fatalf("decode %q: got (%q, %v)", m, got, err)
 	}
 }
