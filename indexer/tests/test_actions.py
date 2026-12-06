@@ -162,7 +162,7 @@ class TestDnsEdgeCases:
     @pytest.mark.asyncio
     async def test_case4_refund_path_is_not_auction_bid(self, traces_dir):
         trace, interfaces = load_trace_from_file(traces_dir / "_Hkxhc9I3LVKriWyrMWsN1eckZAlDjPP7F_wfvpp_1Y=.lz4")
-        # Simulate an already-initialized item: orig_status == 'active' (refund path, not a deploy).
+        # The item is already initialized, so it refunds the payment instead of opening an auction.
         for tx in trace.transactions:
             if tx.account == "0:8B98C2771DA12C48E13AFE190639E5CC0E8D2434C84656A1478E47D3C0388F37":
                 tx.orig_status = 'active'

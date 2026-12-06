@@ -44,6 +44,7 @@ def _is_teleitem(data: dict|NFTItem):
     return False
 
 
+# A payment to the .ton collection that deploys a new item is that item's first bid.
 class DnsFirstBidMatcher(BlockMatcher):
     def __init__(self):
         super().__init__(child_matcher=None, include_excess=False, include_bounces=False)
@@ -751,6 +752,7 @@ def _parse_query_id(node: EventNode) -> int | None:
     return None
 
 
+# Loads the records of the trace's .ton item transactions that can claim or release.
 async def prefetch_dns_auction_events(root_node: EventNode) -> dict[str, dict]:
     repo = context.interface_repository.get()
     if repo is None:
@@ -785,6 +787,7 @@ async def prefetch_dns_auction_events(root_node: EventNode) -> dict[str, dict]:
     return await repo.get_dns_auction_events(tx_hashes)
 
 
+# Adds dns_purchase for each claim record the fill_up matcher did not cover; the carrier action stays.
 async def post_process_dns_claims(blocks: list[Block]) -> list[Block]:
     records = context.dns_auction_events.get()
     if not records:

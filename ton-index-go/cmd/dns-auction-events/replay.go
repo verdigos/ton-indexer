@@ -163,9 +163,8 @@ func isEffectiveTx(tx replayTx) bool {
 	return !tx.Aborted && tx.ComputeSuccess && tx.InMsg != nil && tx.InMsg.Source != "" && !tx.InMsg.Bounced
 }
 
-// replayItemTransactions replays a .ton item's transactions in ascending lt order
-// following ton-blockchain/dns-contract func/nft-item.fc and emits immutable
-// dns_auction_events records for every transaction with a claim, release, or bid.
+// replayItemTransactions applies the nft-item.fc auction rules to an item's transactions in lt order
+// and returns one record per transaction with a claim, release or bid.
 func replayItemTransactions(itemAddr, collectionAddr string, params networkParams, txs []replayTx) ([]models.DNSAuctionEvent, error) {
 	itemAddr = strings.ToUpper(itemAddr)
 	collectionAddr = strings.ToUpper(collectionAddr)

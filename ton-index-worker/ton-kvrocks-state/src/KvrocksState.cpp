@@ -1362,6 +1362,7 @@ std::vector<KvrocksIndexEntry> build_indexes(const PreparedDnsEntryRow& row) {
     }
   }
   if (row.max_bid_address && row.auction_end_time) {
+    // Lua cleanup removes the old members when the auction changes or is claimed.
     const auto end_member = u64_key(*row.auction_end_time) + ":" + id;
     add_lex_index(indexes, "dns_entries", "bidder:" + address_key(*row.max_bid_address) + ":by_auction_end_time",
                   end_member);
@@ -1755,6 +1756,7 @@ std::optional<block::StdAddress> extract_sale_contract_real_owner(std::string pa
   return parse_optional_address_field(obj, owner_field);
 }
 
+// For batch items held by a getgems sale or auction, sets real_owner to its seller in nft_items and dns_entries.
 void append_batch_nft_repair_rows(sw::redis::Redis& redis, const StateBatch& batch, StateBatch& repair_batch) {
   std::vector<std::size_t> row_indexes;
   std::vector<std::string> sale_keys;

@@ -2050,6 +2050,8 @@ func (s *KvrocksStore) QueryDNSAuctions(ctx context.Context, req models.DNSAucti
 	return auctions, next_cursor, nil
 }
 
+// loadDNSItemsAuctions groups each item's records into auctions and returns the participant's rows
+// keyed by the tx hash of the participant's last bid in each auction.
 func (s *KvrocksStore) loadDNSItemsAuctions(
 	ctx context.Context,
 	items []string,
@@ -2153,6 +2155,8 @@ func (s *KvrocksStore) loadDNSItemsAuctions(
 	return result, nil
 }
 
+// QueryDNSAuctionParticipation walks the participant's bids newest first. A bid yields its auction only when it is
+// the participant's last bid there, so each auction appears once and the cursor stays stable under new bids.
 func (s *KvrocksStore) QueryDNSAuctionParticipation(ctx context.Context, req models.DNSAuctionParticipationRequest, settings models.RequestSettings) ([]models.DNSAuctionParticipation, *string, error) {
 	ctx = s.pinReadSnapshot(ctx)
 	if req.Participant == nil {

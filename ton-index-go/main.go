@@ -683,7 +683,7 @@ func GetWalletStates(c *fiber.Ctx) error {
 //
 // @description Query DNS records by exactly one of `wallet`, `domain`, `owner`, or `nft_item_address`.
 // @description Currently .ton and .t.me DNS are supported.
-// @description Filtering by `owner` matches the real owner (including domains listed for sale) and returns records sorted by `last_fill_up_time` ascending (soonest expiry first) with cursor pagination via `after` and `next_cursor`.
+// @description `owner` also matches domains the owner listed for sale; its results sort by `last_fill_up_time` (soonest expiry first) and page with `after` and `next_cursor`.
 //
 // @id api_v3_get_dns_records
 // @tags dns
@@ -693,9 +693,9 @@ func GetWalletStates(c *fiber.Ctx) error {
 // @failure 400 {object} models.RequestError
 // @param wallet query string false "Wallet address in any form. DNS records that contain this address in wallet category will be returned."
 // @param domain query string false "Domain name to search for. DNS records with this exact domain name will be returned."
-// @param owner query string false "Real owner address in any form (includes domains listed for sale). Sorted by last_fill_up_time ascending."
+// @param owner query string false "Real owner address in any form, including domains listed for sale."
 // @param nft_item_address query []string false "DNS NFT item addresses in any form. Max: 1000." collectionFormat(multi)
-// @param after query string false "Opaque pagination cursor from *next_cursor* of the previous page (only for *owner*). Not allowed together with *offset*."
+// @param after query string false "Cursor from *next_cursor* of the previous page; only with *owner*, not with *offset*."
 // @param limit query int32 false "Limit number of queried rows. Use with *after* (for *owner*) or *offset* to batch read." minimum(1) maximum(1000) default(100)
 // @param offset query int32 false "Skip first N rows. Use with *limit* to batch read. Not allowed together with *after*." minimum(0) default(0)
 // @router /api/v3/dns/records [get]
@@ -781,7 +781,7 @@ func GetDNSRecords(c *fiber.Ctx) error {
 // @summary Get Active DNS Auctions
 //
 // @description Returns active or unclaimed DNS auctions sorted by `auction_end_time` ascending.
-// @description When `bidder` is provided, filters to auctions where that address is the current leading bidder; when omitted, returns all active/unclaimed auctions.
+// @description With `bidder`, only auctions where that address is the current leading bidder.
 // @description Use `bidding` for open auctions and `won` for ended but unclaimed auctions.
 // @description Claimed auctions are no longer returned.
 // @description Ordering for *bidding* and *all* can change between pages as auctions update; prefer larger limits.
@@ -793,7 +793,7 @@ func GetDNSRecords(c *fiber.Ctx) error {
 // @Produce json
 // @success 200 {object} models.DNSAuctionsResponse
 // @failure 400 {object} models.RequestError
-// @param bidder query string false "Address of the current leading bidder. When omitted, returns all auctions."
+// @param bidder query string false "Address of the current leading bidder; all auctions when omitted."
 // @param state query string false "Filter by auction state." Enums(all, won, bidding) default(all)
 // @param include_nft_items query bool false "Include NFT item details." default(false)
 // @param after query string false "Opaque pagination cursor from *next_cursor* of the previous page. Returns rows strictly after it; preferred over *offset*."
@@ -838,8 +838,8 @@ func GetDNSAuctions(c *fiber.Ctx) error {
 
 // @summary Get DNS Auctions by Participant
 //
-// @description Returns all .ton DNS auctions in which `participant` placed at least one bid (including first bids and releases).
-// @description Returns one row per (participant, auction), sorted by the participant's last bid in that auction, newest first, with opaque cursor pagination via `after` and `next_cursor`.
+// @description Returns the .ton DNS auctions in which `participant` placed a bid, first bids and releases included.
+// @description One row per auction, sorted by the participant's last bid there, newest first; pages with `after` and `next_cursor`.
 // @description Requires Kvrocks.
 //
 // @id api_v3_get_dns_auctions

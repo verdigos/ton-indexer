@@ -27,9 +27,8 @@ ORDER BY t.account, t.lt, t.hash, m.direction, m.created_lt NULLS FIRST, m.msg_h
 
 const pgBodiesQuery = `SELECT hash::text, body::text FROM message_contents WHERE hash = ANY($1::tonhash[])`
 
-// Mirrors kvrocks_set_indexed_once_script in KvrocksState.cpp: guard on the row hash
-// source_mc_seqno so live worker records always win, then write the payload, lex indexes,
-// and row hash snapshot atomically.
+// Writes the row layout of the worker's kvrocks_set_indexed_once_script; a row hash that exists
+// (a live record) wins.
 var writeIfAbsentScript = redis.NewScript(`
 local current = redis.call('HGET', KEYS[1], 'source_mc_seqno')
 if current then
@@ -250,6 +249,8 @@ func itemNeedsTransferBodies(txs []replayTx) bool {
 	return false
 }
 
+// collectNeededBodyHashes returns the deploy bodies (bidder) and, only for items with a release without
+// payout, the transfer bodies without ownership_assigned: the owner matters only for that release's prev_owner.
 func collectNeededBodyHashes(batch []tonItem, byItem map[string][]replayTx) []string {
 	seen := make(map[string]struct{})
 	var hashes []string

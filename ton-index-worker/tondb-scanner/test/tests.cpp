@@ -445,7 +445,7 @@ TEST(TonDbScanner, ActionDetector_dns_auction_replay) {
   CHECK(NftItemDetectorR::is_dot_ton_dns_root_addr(mainnet_root));
   CHECK(NftItemDetectorR::is_dot_ton_dns_root_addr(testnet_root));
 
-  // Case 4: open by deploy (mainnet 0:8B98...8F37, bidder 0:2465...3BCE, 997259531)
+  // Open by deploy
   {
     auto item = block::StdAddress::parse("0:8B98C2771DA12C48E13AFE190639E5CC0E8D2434C84656A1478E47D3C0388F37").move_as_ok();
     auto bidder = block::StdAddress::parse("0:24658F45A9FEEE05ED0D06A0A19C5C665A9465259A6B5EC1ABB7194F4FCC3BCE").move_as_ok();
@@ -465,7 +465,7 @@ TEST(TonDbScanner, ActionDetector_dns_auction_replay) {
     ASSERT_TRUE(!events[0].bid->outbid.has_value());
   }
 
-  // Case 8: bid with outbid (testnet 0:5219...F069, bidder 0:D6BE...1952, outbid 0:21B8...621D)
+  // Bid with outbid on testnet
   {
     auto item = block::StdAddress::parse("0:52194833F800D7B97ADF22CEC86BFCB822D15C4ADCCD0A7853664F5B902CF069").move_as_ok();
     auto prev_bidder = block::StdAddress::parse("0:21B82AD03C66C471B14E0CC853092719780F45CAF78990BDA10318A3E3CF621D").move_as_ok();
@@ -489,7 +489,7 @@ TEST(TonDbScanner, ActionDetector_dns_auction_replay) {
     ASSERT_EQ("997212132", events[0].bid->outbid->amount->to_dec_string());
   }
 
-  // Case 5: claim with fill_up (mainnet 0:88BD...54DD, winner 0:6540...43F2)
+  // Claim with fill_up
   {
     auto item = block::StdAddress::parse("0:88BDC2CC32C2D6D09B71E48CCD77E307825DF39D071F1DEA2AE60C4FD23554DD").move_as_ok();
     auto winner = block::StdAddress::parse("0:6540EEDC059E667A3F8475C718251D2FF5514348A622838E0AFB2610B85C43F2").move_as_ok();
@@ -510,7 +510,7 @@ TEST(TonDbScanner, ActionDetector_dns_auction_replay) {
     ASSERT_TRUE(!events[0].bid.has_value());
   }
 
-  // Case 1: claim without fill_up (mainnet 0:AC0A...84B4, winner 0:2019...E671)
+  // Claim without fill_up
   {
     auto item = block::StdAddress::parse("0:AC0A9CCE9535761D695ED5E5BFECB1EF5D3D4B0FCF6E41780C485CB4BBED84B4").move_as_ok();
     auto winner = block::StdAddress::parse("0:201934596C24402BAA237B7E10C536B9548F8242EC4B7ECF8A071E418EFFE671").move_as_ok();
@@ -527,7 +527,7 @@ TEST(TonDbScanner, ActionDetector_dns_auction_replay) {
     ASSERT_TRUE(events[0].claim->fill_up.is_null());
   }
 
-  // Case 6: release with payout and release without payout
+  // Release with and without payout
   {
     auto item = block::StdAddress::parse("0:88BDC2CC32C2D6D09B71E48CCD77E307825DF39D071F1DEA2AE60C4FD23554DD").move_as_ok();
     auto prev_owner = block::StdAddress::parse("0:6540EEDC059E667A3F8475C718251D2FF5514348A622838E0AFB2610B85C43F2").move_as_ok();
@@ -613,7 +613,7 @@ TEST(TonDbScanner, ActionDetector_dns_auction_replay) {
     ASSERT_EQ(1796301647u, events[1].bid->auction_end_time.value());
   }
 
-  // No-record cases: failed bid, bounced bid, collection refund on initialized item, op-0 owner renew
+  // Transactions that leave no record
   {
     auto item = block::StdAddress::parse("0:52194833F800D7B97ADF22CEC86BFCB822D15C4ADCCD0A7853664F5B902CF069").move_as_ok();
     auto bidder = block::StdAddress::parse("0:D6BE03809AC9A3CF3DB7A8CBCFD331E3C75D4967CF5124E2FAB836B537811952").move_as_ok();
