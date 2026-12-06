@@ -1407,8 +1407,8 @@ def _fill_dns_release(block: DnsReleaseBlock, action: Action):
     action.source = _addr(_dget(data, 'source'))
     action.destination = _addr(_dget(data, 'nft_address'))
     action.asset = _addr(_dget(data, 'nft_collection'))
-    prev_owner = _addr(_dget(data, 'prev_owner')) if (isinstance(data, dict) and 'prev_owner' in data) or hasattr(data, 'prev_owner') else None
-    payout_amount = _value(_dget(data, 'payout_amount')) if (isinstance(data, dict) and 'payout_amount' in data) or hasattr(data, 'payout_amount') else None
+    prev_owner = _addr(_dget(data, 'prev_owner'))
+    payout_amount = _value(_dget(data, 'payout_amount'))
     action.nft_transfer_data = {
         'query_id': _dget(data, 'query_id'),
         'nft_item_index': _dget(data, 'nft_index'),

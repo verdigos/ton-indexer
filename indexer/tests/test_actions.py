@@ -259,3 +259,28 @@ class TestDnsEdgeCases:
         await process_trace(trace2)
         assert repo2.calls == []
 
+    @pytest.mark.asyncio
+    async def test_dns_purchase_success_when_collection_fill_up_aborts(self, traces_dir):
+        record = {
+            "Ie/VipzBCoEW2fGsNOWrp6drsDTLH1H04w8osgvxOR8=": {
+                "tx_hash": "Ie/VipzBCoEW2fGsNOWrp6drsDTLH1H04w8osgvxOR8=",
+                "nft_item_address": "0:88BDC2CC32C2D6D09B71E48CCD77E307825DF39D071F1DEA2AE60C4FD23554DD",
+                "claim": {
+                    "winner": "0:6540EEDC059E667A3F8475C718251D2FF5514348A622838E0AFB2610B85C43F2",
+                    "amount": "4886683878",
+                    "fill_up": "4764226242",
+                },
+            }
+        }
+        for records in (record, None):
+            trace, interfaces = load_trace_from_file(traces_dir / "90eBj4wNJNwsiZa-ZmnOND1W4Te0Bu4crgLCG1gJv90=.lz4")
+            for tx in trace.transactions:
+                if tx.hash == "L1W3i6ZAbvSINGqX5gW4hpQql3dq0SDRslA05vn06sU=":
+                    tx.aborted = True
+            context.interface_repository.set(TestInterfaceRepository(interfaces, dns_auction_events=records))
+            _, state, actions, _ = await process_trace(trace)
+            assert state == 'ok'
+            purchase = next(a for a in actions if a.type == 'dns_purchase')
+            assert purchase.success is True
+
+

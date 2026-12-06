@@ -10,11 +10,6 @@ from indexer.events import context
 from indexer.events.blocks.basic_blocks import Block, TonTransferBlock, CallContractBlock
 from indexer.events.blocks.basic_matchers import BlockMatcher, GenericMatcher, BlockTypeMatcher, ContractMatcher
 from indexer.events.blocks.dns import (
-    DNS_CODE_HASH,
-    DNS_TESTNET_CODE_HASH,
-    DNS_CODE_HASHES,
-    DNS_COLLECTION,
-    DNS_TESTNET_COLLECTION,
     DNS_COLLECTIONS,
     DnsRenewBlock,
     _is_dns_item,
@@ -671,7 +666,7 @@ class DnsPurchaseMatcher(BlockMatcher):
         ))
 
         new_block.merge_blocks([block])
-        new_block.failed = block.get_message().transaction.aborted
+        new_block.failed = call_contract_block.get_message().transaction.aborted
         return [new_block]
 
 @dataclass
