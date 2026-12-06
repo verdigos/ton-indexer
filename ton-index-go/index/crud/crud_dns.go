@@ -44,25 +44,19 @@ func decodeDNSAuctionCursor(cursor string) (string, error) {
 
 // DNS auction participation cursors are raw bidder-index members
 // "{20-digit zero-padded lt}:{nft_item_address}:{tx_hash}" in URL-safe base64.
-func parseDNSBidderMember(member string) (uint64, string, string, error) {
+func parseDNSBidderMember(member string) (string, string, error) {
 	if len(member) < 24 || member[20] != ':' {
-		return 0, "", "", fmt.Errorf("invalid bidder index member")
+		return "", "", fmt.Errorf("invalid bidder index member")
 	}
-	for _, c := range member[:20] {
-		if c < '0' || c > '9' {
-			return 0, "", "", fmt.Errorf("invalid bidder index member")
-		}
-	}
-	lt, err := strconv.ParseUint(member[:20], 10, 64)
-	if err != nil {
-		return 0, "", "", fmt.Errorf("invalid bidder index member")
+	if _, err := strconv.ParseUint(member[:20], 10, 64); err != nil {
+		return "", "", fmt.Errorf("invalid bidder index member")
 	}
 	rest := member[21:]
 	lastColon := strings.LastIndexByte(rest, ':')
 	if lastColon <= 0 || lastColon >= len(rest)-1 {
-		return 0, "", "", fmt.Errorf("invalid bidder index member")
+		return "", "", fmt.Errorf("invalid bidder index member")
 	}
-	return lt, rest[:lastColon], rest[lastColon+1:], nil
+	return rest[:lastColon], rest[lastColon+1:], nil
 }
 
 func decodeDNSBidderCursor(cursor string) (string, error) {
@@ -71,7 +65,7 @@ func decodeDNSBidderCursor(cursor string) (string, error) {
 		return "", fmt.Errorf("invalid after cursor")
 	}
 	member := string(raw)
-	if _, _, _, err := parseDNSBidderMember(member); err != nil {
+	if _, _, err := parseDNSBidderMember(member); err != nil {
 		return "", fmt.Errorf("invalid after cursor")
 	}
 	return member, nil
@@ -128,7 +122,7 @@ func (db *DbClient) QueryDNSRecords(req models.DNSRecordsRequest, settings model
 
 	var limit_query string
 	limit := int32(settings.DefaultLimit)
-	if len(req.NftItemAddress) == 0 || lim_req.Limit != nil || lim_req.Offset != nil {
+	if len(req.NftItemAddress) == 0 {
 		limit_query, err = limitQuery(lim_req, settings)
 		if err != nil {
 			return nil, nil, nil, err
@@ -183,9 +177,6 @@ func (db *DbClient) QueryDNSRecords(req models.DNSRecordsRequest, settings model
         FROM dns_entries d
         LEFT JOIN nft_items n ON n.address = d.nft_item_address AND NOT n.destroyed
         WHERE ` + filterStr + ` AND NOT d.destroyed`
-		if limit_query != "" {
-			query += ` ORDER BY d.nft_item_address ASC ` + limit_query
-		}
 	default:
 		return nil, nil, nil, models.IndexError{Code: 422, Message: "one of wallet, domain, owner, or nft_item_address is required"}
 	}

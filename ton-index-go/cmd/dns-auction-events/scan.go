@@ -25,8 +25,6 @@ JOIN messages m
 WHERE t.account = ANY($1::tonaddr[])
 ORDER BY t.account, t.lt, t.hash, m.direction, m.created_lt NULLS FIRST, m.msg_hash`
 
-const pgBodiesQuery = `SELECT hash::text, body::text FROM message_contents WHERE hash = ANY($1::tonhash[])`
-
 // Writes the row layout of the worker's kvrocks_set_indexed_once_script; a row hash that exists
 // (a live record) wins.
 var writeIfAbsentScript = redis.NewScript(`
@@ -289,68 +287,39 @@ func collectNeededBodyHashes(batch []tonItem, byItem map[string][]replayTx) []st
 	return hashes
 }
 
-func fetchBodies(ctx context.Context, kv redis.UniversalClient, conn *pgx.Conn, hashes []string) (map[string]string, error) {
+func fetchBodies(ctx context.Context, kv redis.UniversalClient, hashes []string) (map[string]string, error) {
 	bodies := make(map[string]string, len(hashes))
 	if len(hashes) == 0 {
 		return bodies, nil
 	}
 
-	if kv != nil {
-		for start := 0; start < len(hashes); start += kvBatch {
-			if start > 0 {
-				time.Sleep(kvPause)
-			}
-			chunk := hashes[start:min(start+kvBatch, len(hashes))]
-			keys := make([]string, len(chunk))
-			for i, h := range chunk {
-				keys[i] = keyPrefix + ":message_contents:" + h + ":payload"
-			}
-			vals, err := kv.MGet(ctx, keys...).Result()
-			if err != nil {
-				return nil, fmt.Errorf("mget message_contents: %w", err)
-			}
-			for i, v := range vals {
-				s, ok := v.(string)
-				if !ok || s == "" {
-					continue
-				}
-				var mc struct {
-					Body string `json:"body"`
-				}
-				if err := json.Unmarshal([]byte(s), &mc); err != nil {
-					return nil, fmt.Errorf("decode message_contents %s: %w", chunk[i], err)
-				}
-				if mc.Body != "" {
-					bodies[chunk[i]] = mc.Body
-				}
-			}
+	for start := 0; start < len(hashes); start += kvBatch {
+		if start > 0 {
+			time.Sleep(kvPause)
 		}
-	}
-
-	var missing []string
-	for _, h := range hashes {
-		if _, ok := bodies[h]; !ok {
-			missing = append(missing, h)
+		chunk := hashes[start:min(start+kvBatch, len(hashes))]
+		keys := make([]string, len(chunk))
+		for i, h := range chunk {
+			keys[i] = keyPrefix + ":message_contents:" + h + ":payload"
 		}
-	}
-	if len(missing) > 0 && conn != nil {
-		rows, err := conn.Query(ctx, pgBodiesQuery, missing)
+		vals, err := kv.MGet(ctx, keys...).Result()
 		if err != nil {
-			return nil, fmt.Errorf("query message_contents: %w", err)
+			return nil, fmt.Errorf("mget message_contents: %w", err)
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var hash string
-			var body *string
-			if err := rows.Scan(&hash, &body); err != nil {
-				return nil, fmt.Errorf("scan message_contents: %w", err)
+		for i, v := range vals {
+			s, ok := v.(string)
+			if !ok || s == "" {
+				continue
 			}
-			if body != nil && *body != "" {
-				bodies[hash] = *body
+			var mc struct {
+				Body string `json:"body"`
 			}
-		}
-		if err := rows.Err(); err != nil {
-			return nil, fmt.Errorf("iterate message_contents: %w", err)
+			if err := json.Unmarshal([]byte(s), &mc); err != nil {
+				return nil, fmt.Errorf("decode message_contents %s: %w", chunk[i], err)
+			}
+			if mc.Body != "" {
+				bodies[chunk[i]] = mc.Body
+			}
 		}
 	}
 
@@ -455,7 +424,7 @@ func run(ctx context.Context, srcKV redis.UniversalClient, dstKV redis.Universal
 			return fmt.Errorf("batch %d-%d: %w", start, end, err)
 		}
 		neededHashes := collectNeededBodyHashes(batch, byItem)
-		bodies, err := fetchBodies(ctx, srcKV, conn, neededHashes)
+		bodies, err := fetchBodies(ctx, srcKV, neededHashes)
 		if err != nil {
 			return fmt.Errorf("batch %d-%d bodies: %w", start, end, err)
 		}

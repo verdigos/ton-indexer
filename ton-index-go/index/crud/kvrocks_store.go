@@ -1814,7 +1814,7 @@ type kvNFTItemOwnerPayload struct {
 	Destroyed    bool                   `json:"destroyed"`
 }
 
-func (s *KvrocksStore) decodeDNSRecordsWithNFT(ids []string, payloads map[string]string, nftPayloads map[string]string) ([]models.DNSRecord, error) {
+func (s *KvrocksStore) decodeDNSRecords(ids []string, payloads map[string]string, nftPayloads map[string]string) ([]models.DNSRecord, error) {
 	res := make([]models.DNSRecord, 0, len(ids))
 	for _, id := range ids {
 		payload, ok := payloads[id]
@@ -1941,24 +1941,9 @@ func (s *KvrocksStore) QueryDNSRecords(ctx context.Context, req models.DNSRecord
 			nextCursor = &cursor
 		}
 	case len(req.NftItemAddress) > 0:
-		if len(req.NftItemAddress) > 1000 {
-			return nil, nil, models.IndexError{Code: 422, Message: "at most 1000 nft_item_address values are allowed"}
-		}
 		seen := make(map[string]struct{}, len(req.NftItemAddress))
 		for _, addr := range req.NftItemAddress {
 			ids = appendUniqueString(ids, seen, string(addr))
-		}
-		if limReq.Limit != nil || limReq.Offset != nil {
-			start := int(offset)
-			if start >= len(ids) {
-				ids = nil
-			} else {
-				end := start + int(limit)
-				if end > len(ids) {
-					end = len(ids)
-				}
-				ids = ids[start:end]
-			}
 		}
 	default:
 		return nil, nil, models.IndexError{Code: 422, Message: "one of wallet, domain, owner, or nft_item_address is required"}
@@ -1972,7 +1957,7 @@ func (s *KvrocksStore) QueryDNSRecords(ctx context.Context, req models.DNSRecord
 	if err != nil {
 		return nil, nil, err
 	}
-	records, err := s.decodeDNSRecordsWithNFT(ids, fetched[0], fetched[1])
+	records, err := s.decodeDNSRecords(ids, fetched[0], fetched[1])
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2159,9 +2144,6 @@ func (s *KvrocksStore) loadDNSItemsAuctions(
 // the participant's last bid there, so each auction appears once and the cursor stays stable under new bids.
 func (s *KvrocksStore) QueryDNSAuctionParticipation(ctx context.Context, req models.DNSAuctionParticipationRequest, settings models.RequestSettings) ([]models.DNSAuctionParticipation, *string, error) {
 	ctx = s.pinReadSnapshot(ctx)
-	if req.Participant == nil {
-		return nil, nil, models.IndexError{Code: 422, Message: "participant address is required"}
-	}
 	limit, _, err := kvrocksLimitOffset(req.GetLimitParams(), settings)
 	if err != nil {
 		return nil, nil, err
@@ -2212,7 +2194,7 @@ func (s *KvrocksStore) QueryDNSAuctionParticipation(ctx context.Context, req mod
 		newItems := make([]string, 0)
 		seenNew := make(map[string]struct{})
 		for _, m := range members {
-			_, item, txHash, err := parseDNSBidderMember(m)
+			item, txHash, err := parseDNSBidderMember(m)
 			if err != nil {
 				continue
 			}
@@ -3313,7 +3295,7 @@ func (s *KvrocksStore) batchPrimaryDomains(ctx context.Context, addrList []model
 		if len(ids) == 0 {
 			continue
 		}
-		records, err := s.decodeDNSRecordsWithNFT(ids, payloads, nil)
+		records, err := s.decodeDNSRecords(ids, payloads, nil)
 		if err != nil {
 			return nil, err
 		}

@@ -147,9 +147,7 @@ class AuctionBidMatcher(BlockMatcher):
                         break
                 if not has_outbid:
                     msg = block.get_message()
-                    if (not block.failed
-                            and not block.event_nodes[0].failed
-                            and not msg.transaction.aborted
+                    if (not msg.transaction.aborted
                             and not msg.bounced
                             and block.event_nodes[0].get_opcode() in (0, None)
                             and msg.source not in DNS_COLLECTIONS):
@@ -632,18 +630,10 @@ class DnsPurchaseMatcher(BlockMatcher):
 
         parent_tx_hash = call_contract_block.get_message().transaction.hash
         record = context.dns_auction_events.get().get(parent_tx_hash)
-        claim = record.get('claim') if isinstance(record, dict) else None
+        claim = record.get('claim') if record else None
 
-        new_owner = (
-            AccountId(claim['winner'])
-            if isinstance(claim, dict) and claim.get('winner')
-            else AccountId(call_contract_block.get_message().source)
-        )
-        price = (
-            Amount(int(claim['amount']))
-            if isinstance(claim, dict) and claim.get('amount') is not None
-            else Amount(block.get_message().value)
-        )
+        new_owner = AccountId(claim['winner']) if claim else AccountId(call_contract_block.get_message().source)
+        price = Amount(int(claim['amount'])) if claim else Amount(block.get_message().value)
 
         new_block = DnsPurchaseBlock(NftPurchaseData(
             nft_address = AccountId(block.get_message().source),
@@ -720,8 +710,8 @@ class DnsReleaseMatcher(BlockMatcher):
         else:
             tx_hash = block.get_message().transaction.hash
             record = context.dns_auction_events.get().get(tx_hash)
-            release = record.get('release') if isinstance(record, dict) else None
-            if isinstance(release, dict) and release.get('prev_owner'):
+            release = record.get('release') if record else None
+            if release and release.get('prev_owner'):
                 prev_owner = AccountId(release['prev_owner'])
 
         new_block = DnsReleaseBlock(DnsReleaseData(
@@ -767,12 +757,10 @@ async def prefetch_dns_auction_events(root_node: EventNode) -> dict[str, dict]:
         msg = ev.message
         if msg.direction != 'in' or msg.source is None or msg.destination is None:
             continue
-        if msg.bounced or ev.failed:
+        if msg.bounced:
             continue
         tx = ev.get_tx()
         if tx is None or tx.aborted:
-            continue
-        if tx.compute_exit_code is not None and tx.compute_exit_code not in (0, 1):
             continue
         op = ev.get_opcode()
         if op is None or op == 0:
@@ -793,11 +781,7 @@ async def post_process_dns_claims(blocks: list[Block]) -> list[Block]:
     if not records:
         return blocks
 
-    claim_records = {
-        tx_hash: rec['claim']
-        for tx_hash, rec in records.items()
-        if isinstance(rec, dict) and isinstance(rec.get('claim'), dict)
-    }
+    claim_records = {tx_hash: rec['claim'] for tx_hash, rec in records.items() if rec.get('claim')}
     if not claim_records:
         return blocks
 
@@ -825,10 +809,8 @@ async def post_process_dns_claims(blocks: list[Block]) -> list[Block]:
     repo = context.interface_repository.get()
     for tx_h, ev in claim_nodes.items():
         claim = claim_records[tx_h]
-        winner = claim.get('winner')
-        amount = claim.get('amount')
-        if not winner or amount is None:
-            continue
+        winner = claim['winner']
+        amount = claim['amount']
         item_addr = ev.message.destination
         nft = await repo.get_nft_item(item_addr) if repo is not None else None
         collection_addr = nft.collection_address if nft is not None else None

@@ -605,7 +605,7 @@ TEST(TonDbScanner, ActionDetector_dns_auction_replay) {
     ActionDetector::DnsItemState final_state{true, std::nullopt,
         ActionDetector::DnsItemAuction{bidder2, td::make_refint(td::BigInt256(1050000000)), 1796301647}};
     auto events = ActionDetector::replay_dns_auction_block(mainnet_root, ActionDetector::DnsItemState{}, final_state,
-                                                           {&tx3, &tx2, &tx1});
+                                                           {&tx1, &tx2, &tx3});
     ASSERT_EQ(2u, events.size());
     ASSERT_TRUE(!events[0].bid->auction_end_time.has_value());
     ASSERT_EQ("deploy", events[0].bid->opens.value());

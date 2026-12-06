@@ -422,10 +422,6 @@ public:
     constexpr uint32_t op_dns_balance_release = 0x4ed14b65u;
     constexpr uint32_t op_transfer = 0x5fcc3d14u;
 
-    std::stable_sort(txs.begin(), txs.end(), [](const schema::Transaction* a, const schema::Transaction* b) {
-      return a->lt < b->lt;
-    });
-
     auto message_opcode = [](const schema::Message& msg) -> std::optional<uint32_t> {
       if (msg.body.not_null()) {
         vm::CellSlice cs = vm::load_cell_slice(msg.body);
@@ -594,47 +590,6 @@ public:
   }
 
 private:
-  static td::Result<td::Ref<vm::Cell>> load_account_data_cell(vm::CellDbReader& reader,
-                                                              const td::Bits256& account_state_hash) {
-    TRY_RESULT(account_cell, reader.load_cell(account_state_hash.as_slice()));
-    int account_tag = block::gen::t_Account.get_tag(vm::load_cell_slice(account_cell));
-    if (account_tag == block::gen::Account::account_none) {
-      return td::Ref<vm::Cell>{};
-    }
-    if (account_tag != block::gen::Account::account) {
-      return td::Status::Error("Unknown account tag");
-    }
-    block::gen::Account::Record_account account;
-    if (!tlb::unpack_cell(account_cell, account)) {
-      return td::Status::Error("Failed to unpack Account");
-    }
-    block::gen::AccountStorage::Record storage;
-    if (!tlb::csr_unpack(account.storage, storage)) {
-      return td::Status::Error("Failed to unpack AccountStorage");
-    }
-    int state_tag = block::gen::t_AccountState.get_tag(storage.state.write());
-    if (state_tag == block::gen::AccountState::account_uninit ||
-        state_tag == block::gen::AccountState::account_frozen) {
-      return td::Ref<vm::Cell>{};
-    }
-    if (state_tag != block::gen::AccountState::account_active) {
-      return td::Status::Error("Unknown account state tag");
-    }
-    block::gen::AccountState::Record_account_active active;
-    if (!tlb::csr_unpack(storage.state, active)) {
-      return td::Status::Error("Failed to unpack AccountState active");
-    }
-    block::gen::StateInit::Record state_init;
-    if (!tlb::csr_unpack(active.x, state_init)) {
-      return td::Status::Error("Failed to unpack StateInit");
-    }
-    auto& data_cs = state_init.data.write();
-    if (data_cs.fetch_long(1) != 0) {
-      return data_cs.prefetch_ref();
-    }
-    return td::Ref<vm::Cell>{};
-  }
-
   void process_dns_auction_block(const schema::Block& block,
                                  const std::unordered_map<block::StdAddress, block::StdAddress>& dot_ton_collections) {
     std::unordered_map<block::StdAddress, std::vector<const schema::Transaction*>> item_txs;
@@ -648,10 +603,6 @@ private:
     }
 
     for (auto& [item_addr, txs] : item_txs) {
-      std::stable_sort(txs.begin(), txs.end(), [](const schema::Transaction* a, const schema::Transaction* b) {
-        return a->lt < b->lt;
-      });
-
       if (std::none_of(txs.begin(), txs.end(), [](const auto* tx) { return is_effective_dns_tx(*tx); })) {
         continue;
       }
@@ -667,13 +618,19 @@ private:
                      << ": cell_db_reader not available";
           continue;
         }
-        auto data_r = load_account_data_cell(*block_->cell_db_reader_, first_tx->account_state_hash_before);
-        if (data_r.is_error()) {
+        auto cell_r = block_->cell_db_reader_->load_cell(first_tx->account_state_hash_before.as_slice());
+        if (cell_r.is_error()) {
           LOG(DEBUG) << "Failed to load DNS item seed for " << convert::to_raw_address(item_addr) << ": "
-                     << data_r.move_as_error();
+                     << cell_r.move_as_error();
           continue;
         }
-        auto seed_r = parse_dns_item_state(data_r.move_as_ok());
+        auto account_r = ParseQuery::parse_account(cell_r.move_as_ok(), 0, td::Bits256{}, 0);
+        if (account_r.is_error()) {
+          LOG(DEBUG) << "Failed to load DNS item seed for " << convert::to_raw_address(item_addr) << ": "
+                     << account_r.move_as_error();
+          continue;
+        }
+        auto seed_r = parse_dns_item_state(account_r.move_as_ok().data);
         if (seed_r.is_error()) {
           LOG(DEBUG) << "Failed to parse DNS item seed for " << convert::to_raw_address(item_addr) << ": "
                      << seed_r.move_as_error();
@@ -684,26 +641,13 @@ private:
 
       const auto& last_tx = *txs.back();
       std::optional<DnsItemState> final_state;
-      td::Ref<vm::Cell> final_data;
-      bool found_final = false;
       for (const auto& acc_state : block_->account_states_) {
         if (acc_state.account == item_addr && acc_state.hash == last_tx.account_state_hash_after) {
-          final_data = acc_state.data;
-          found_final = true;
+          auto final_r = parse_dns_item_state(acc_state.data);
+          if (final_r.is_ok()) {
+            final_state = final_r.move_as_ok();
+          }
           break;
-        }
-      }
-      if (!found_final && last_tx.end_status == schema::AccountStatus::active && block_->cell_db_reader_) {
-        auto data_r = load_account_data_cell(*block_->cell_db_reader_, last_tx.account_state_hash_after);
-        if (data_r.is_ok()) {
-          final_data = data_r.move_as_ok();
-          found_final = true;
-        }
-      }
-      if (found_final) {
-        auto final_r = parse_dns_item_state(final_data);
-        if (final_r.is_ok()) {
-          final_state = final_r.move_as_ok();
         }
       }
 

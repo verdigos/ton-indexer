@@ -335,8 +335,6 @@ class KvRocksRepository(InterfaceRepository):
         return result
 
     async def get_dns_auction_events(self, tx_hashes: list[str]) -> dict[str, dict]:
-        if not tx_hashes or not kvrocks.is_enabled():
-            return {}
         return await kvrocks.get_payloads("dns_auction_events", tx_hashes)
 
 

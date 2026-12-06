@@ -13,12 +13,11 @@ const (
 	mainnetTonCollection = "0:B774D95EB20543F186C06B371AB88AD704F7E256130CAF96189368A7D0CB6CCF"
 	testnetTonCollection = "0:E33ED33A42EB2032059F97D90C706F8400BB256D32139CA707F1564AD699C7DD"
 
-	opFillUp                    uint32 = 0x370fec51
-	opOutbidNotification        uint32 = 0x557cea20
-	opDNSBalanceRelease         uint32 = 0x4ed14b65
-	opTransfer                  uint32 = 0x5fcc3d14
-	opOwnershipAssigned         uint32 = 0x05138d91
-	opProcessGovernanceDecision uint32 = 0x44beae41
+	opFillUp             uint32 = 0x370fec51
+	opOutbidNotification uint32 = 0x557cea20
+	opDNSBalanceRelease  uint32 = 0x4ed14b65
+	opTransfer           uint32 = 0x5fcc3d14
+	opOwnershipAssigned  uint32 = 0x05138d91
 )
 
 type networkParams struct {
@@ -302,10 +301,6 @@ func replayItemTransactions(itemAddr, collectionAddr string, params networkParam
 			if newOwner, err := decodeTransferNewOwner(in.BodyB64); err == nil && newOwner != "" {
 				owner = newOwner
 			} else if ownershipAssigned != nil && ownershipAssigned.Destination != "" {
-				owner = strings.ToUpper(ownershipAssigned.Destination)
-			}
-		case opProcessGovernanceDecision:
-			if ownershipAssigned != nil && ownershipAssigned.Destination != "" {
 				owner = strings.ToUpper(ownershipAssigned.Destination)
 			}
 		case opDNSBalanceRelease:
