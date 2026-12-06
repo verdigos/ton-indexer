@@ -60,6 +60,7 @@ var ActionTypeShortcuts = map[string][]string{
 		"v5",
 		"nft_offer_create", "nft_offer_cancel", "nft_offer_expire", "nft_offer_signed_cancel", "nft_offer_accept",
 		"nft_fixed_sale_create", "nft_fixed_sale_update", "nft_fixed_sale_purchase", "nft_fixed_sale_cancel",
+		"dns_edit_content",
 	},
 	"latest": {"v6"},
 	"staking": {
@@ -78,7 +79,7 @@ var ActionTypeShortcuts = map[string][]string{
 		"dns_purchase", "dns_release",
 	},
 	"dns": {
-		"change_dns", "delete_dns", "renew_dns", "dns_purchase", "dns_release",
+		"change_dns", "delete_dns", "renew_dns", "dns_purchase", "dns_release", "dns_edit_content",
 	},
 	"dns.v2": {
 		"dns", "dns_purchase", "dns_release",
