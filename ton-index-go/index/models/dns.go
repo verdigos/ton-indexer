@@ -90,6 +90,7 @@ type DNSAuctionEventBid struct {
 }
 
 type DNSAuctionEvent struct {
+	SchemaVersion  int                     `json:"schema_version"`
 	SourceMcSeqno  int32                   `json:"source_mc_seqno"`
 	TxHash         HashType                `json:"tx_hash"`
 	TxLt           uint64                  `json:"tx_lt,string"`

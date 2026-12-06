@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	keyPrefix        = "ton-index:v1"
-	defaultBatchSize = 100
-	defaultPause     = 200 * time.Millisecond
+	keyPrefix = "ton-index:v1"
+	kvBatch   = 100
+	kvPause   = 200 * time.Millisecond
 )
 
 func openPG(ctx context.Context, dsn string) (*pgx.Conn, error) {
@@ -30,18 +30,13 @@ func openPG(ctx context.Context, dsn string) (*pgx.Conn, error) {
 }
 
 func main() {
-	var pgDsn, kvrocksAddr, kvrocksPassword, outPath string
-	var batchSize int
-	var pause time.Duration
+	var pgDsn, kvrocksAddr, kvrocksPassword string
 	var dryRun bool
 
 	flag.StringVar(&pgDsn, "pg", "postgresql://localhost:5432", "PostgreSQL connection string with full transaction history")
 	flag.StringVar(&kvrocksAddr, "kvrocks", "", "Kvrocks master address")
 	flag.StringVar(&kvrocksPassword, "kvrocks-password", "", "Kvrocks password")
 	flag.BoolVar(&dryRun, "dry-run", false, "Replay history without writing to Kvrocks")
-	flag.StringVar(&outPath, "out", "", "Optional path to write replayed event records as JSON lines")
-	flag.IntVar(&batchSize, "batch-size", defaultBatchSize, "Items per Postgres query and records per Kvrocks write batch")
-	flag.DurationVar(&pause, "pause", defaultPause, "Pause between batches")
 	flag.Usage = func() {
 		fmt.Fprintln(flag.CommandLine.Output(), "Usage: dns-auction-events [flags]\n\nBackfill .ton DNS auction event records from PostgreSQL transaction history into Kvrocks.")
 		flag.PrintDefaults()
@@ -51,14 +46,8 @@ func main() {
 	if kvrocksAddr == "" {
 		log.Fatal("-kvrocks is required")
 	}
-	if batchSize < 1 {
-		log.Fatal("-batch-size must be >= 1")
-	}
-	if pause < 0 {
-		log.Fatal("-pause must be >= 0")
-	}
 
-	log.Printf("start: kvrocks=%s dry_run=%v batch_size=%d pause=%s", kvrocksAddr, dryRun, batchSize, pause)
+	log.Printf("start: kvrocks=%s dry_run=%v", kvrocksAddr, dryRun)
 
 	ctx := context.Background()
 	client := redis.NewClient(&redis.Options{
@@ -72,7 +61,7 @@ func main() {
 	if !dryRun {
 		dst = client
 	}
-	if err := run(ctx, client, dst, pgDsn, outPath, batchSize, pause); err != nil {
+	if err := run(ctx, client, dst, pgDsn); err != nil {
 		log.Fatal(err)
 	}
 }

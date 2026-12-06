@@ -1,13 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,17 +27,34 @@ ORDER BY t.account, t.lt, t.hash, m.direction, m.created_lt NULLS FIRST, m.msg_h
 
 const pgBodiesQuery = `SELECT hash::text, body::text FROM message_contents WHERE hash = ANY($1::tonhash[])`
 
-// Write the immutable event payload and its lex indexes only when the payload key is absent,
-// so records written live by the worker always win.
+// Mirrors kvrocks_set_indexed_once_script in KvrocksState.cpp: guard on the row hash
+// source_mc_seqno so live worker records always win, then write the payload, lex indexes,
+// and row hash snapshot atomically.
 var writeIfAbsentScript = redis.NewScript(`
-if redis.call('SET', KEYS[1], ARGV[1], 'NX') then
-  redis.call('ZADD', KEYS[2], 0, ARGV[2])
-  if KEYS[3] and KEYS[3] ~= '' then
-    redis.call('ZADD', KEYS[3], 0, ARGV[3])
-  end
-  return 1
+local current = redis.call('HGET', KEYS[1], 'source_mc_seqno')
+if current then
+  return 0
 end
-return 0
+redis.call('SET', KEYS[2], ARGV[2])
+redis.call('ZADD', KEYS[3], 0, ARGV[3])
+local fields = {
+  'source_mc_seqno', ARGV[1],
+  'first_seen_seqno', ARGV[1],
+  'idx_count', '1',
+  'idx_rev', '1',
+  'idx_key_1', KEYS[3],
+  'idx_member_1', ARGV[3],
+}
+if KEYS[4] and KEYS[4] ~= '' then
+  redis.call('ZADD', KEYS[4], 0, ARGV[4])
+  fields[6] = '2'
+  fields[#fields + 1] = 'idx_key_2'
+  fields[#fields + 1] = KEYS[4]
+  fields[#fields + 1] = 'idx_member_2'
+  fields[#fields + 1] = ARGV[4]
+end
+redis.call('HSET', KEYS[1], unpack(fields))
+return 1
 `)
 
 type tonItem struct {
@@ -74,8 +88,12 @@ func u64Key(v uint64) string {
 	return strings.Repeat("0", 20-len(s)) + s
 }
 
+func eventRowKey(txHash string) string {
+	return keyPrefix + ":dns_auction_events:" + txHash
+}
+
 func eventPayloadKey(txHash string) string {
-	return keyPrefix + ":dns_auction_events:" + txHash + ":payload"
+	return eventRowKey(txHash) + ":payload"
 }
 
 func itemIndexKey(item string) string {
@@ -86,7 +104,7 @@ func bidderIndexKey(bidder string) string {
 	return keyPrefix + ":idx:dns_auction_events:bidder:" + bidder + ":by_lt"
 }
 
-func loadTonItems(ctx context.Context, kv redis.UniversalClient, pause time.Duration) ([]tonItem, error) {
+func loadTonItems(ctx context.Context, kv redis.UniversalClient) ([]tonItem, error) {
 	seen := make(map[string]struct{})
 	var items []tonItem
 	for _, col := range tonCollections {
@@ -94,8 +112,8 @@ func loadTonItems(ctx context.Context, kv redis.UniversalClient, pause time.Dura
 		log.Printf("loading .ton items of collection %s", col.root)
 		loaded := 0
 		for start := int64(0); ; start += 1000 {
-			if start > 0 && pause > 0 {
-				time.Sleep(pause)
+			if start > 0 {
+				time.Sleep(kvPause)
 			}
 			members, err := kv.ZRange(ctx, key, start, start+999).Result()
 			if err != nil {
@@ -270,18 +288,18 @@ func collectNeededBodyHashes(batch []tonItem, byItem map[string][]replayTx) []st
 	return hashes
 }
 
-func fetchBodies(ctx context.Context, kv redis.UniversalClient, conn *pgx.Conn, hashes []string, batchSize int, pause time.Duration) (map[string]string, error) {
+func fetchBodies(ctx context.Context, kv redis.UniversalClient, conn *pgx.Conn, hashes []string) (map[string]string, error) {
 	bodies := make(map[string]string, len(hashes))
 	if len(hashes) == 0 {
 		return bodies, nil
 	}
 
 	if kv != nil {
-		for start := 0; start < len(hashes); start += batchSize {
-			if start > 0 && pause > 0 {
-				time.Sleep(pause)
+		for start := 0; start < len(hashes); start += kvBatch {
+			if start > 0 {
+				time.Sleep(kvPause)
 			}
-			chunk := hashes[start:min(start+batchSize, len(hashes))]
+			chunk := hashes[start:min(start+kvBatch, len(hashes))]
 			keys := make([]string, len(chunk))
 			for i, h := range chunk {
 				keys[i] = keyPrefix + ":message_contents:" + h + ":payload"
@@ -351,21 +369,13 @@ func attachBodies(batch []tonItem, byItem map[string][]replayTx, bodies map[stri
 	}
 }
 
-func writeEventBatch(ctx context.Context, dst redis.UniversalClient, outWriter io.Writer, events []models.DNSAuctionEvent, batchSize int, pause time.Duration) (applied int, skipped int, err error) {
-	if outWriter != nil {
-		enc := json.NewEncoder(outWriter)
-		for _, ev := range events {
-			if err := enc.Encode(ev); err != nil {
-				return applied, skipped, fmt.Errorf("encode jsonl: %w", err)
-			}
-		}
-	}
+func writeEventBatch(ctx context.Context, dst redis.UniversalClient, events []models.DNSAuctionEvent) (applied int, skipped int, err error) {
 	if dst == nil || len(events) == 0 {
 		return applied, skipped, nil
 	}
 
-	for start := 0; start < len(events); start += batchSize {
-		chunk := events[start:min(start+batchSize, len(events))]
+	for start := 0; start < len(events); start += kvBatch {
+		chunk := events[start:min(start+kvBatch, len(events))]
 		pipe := dst.Pipeline()
 		cmds := make([]*redis.Cmd, 0, len(chunk))
 		for _, ev := range chunk {
@@ -375,10 +385,12 @@ func writeEventBatch(ctx context.Context, dst redis.UniversalClient, outWriter i
 			}
 			ltStr := u64Key(ev.TxLt)
 			keys := []string{
+				eventRowKey(string(ev.TxHash)),
 				eventPayloadKey(string(ev.TxHash)),
 				itemIndexKey(string(ev.NftItemAddress)),
 			}
 			args := []interface{}{
+				strconv.FormatInt(int64(ev.SourceMcSeqno), 10),
 				string(data),
 				ltStr + ":" + string(ev.TxHash),
 			}
@@ -402,15 +414,13 @@ func writeEventBatch(ctx context.Context, dst redis.UniversalClient, outWriter i
 				skipped++
 			}
 		}
-		if pause > 0 {
-			time.Sleep(pause)
-		}
+		time.Sleep(kvPause)
 	}
 	return applied, skipped, nil
 }
 
-func run(ctx context.Context, srcKV redis.UniversalClient, dstKV redis.UniversalClient, pgDsn string, outPath string, batchSize int, pause time.Duration) error {
-	items, err := loadTonItems(ctx, srcKV, pause)
+func run(ctx context.Context, srcKV redis.UniversalClient, dstKV redis.UniversalClient, pgDsn string) error {
+	items, err := loadTonItems(ctx, srcKV)
 	if err != nil {
 		return fmt.Errorf("load .ton items: %w", err)
 	}
@@ -428,17 +438,6 @@ func run(ctx context.Context, srcKV redis.UniversalClient, dstKV redis.Universal
 		}
 	}
 
-	var outFile *os.File
-	var outBuf *bufio.Writer
-	if outPath != "" {
-		outFile, err = os.Create(outPath)
-		if err != nil {
-			return fmt.Errorf("create -out %s: %w", outPath, err)
-		}
-		defer outFile.Close()
-		outBuf = bufio.NewWriter(outFile)
-	}
-
 	var (
 		totalEvents  int
 		totalApplied int
@@ -446,8 +445,8 @@ func run(ctx context.Context, srcKV redis.UniversalClient, dstKV redis.Universal
 		failedItems  int
 	)
 
-	for start := 0; start < len(items); start += batchSize {
-		end := min(start+batchSize, len(items))
+	for start := 0; start < len(items); start += kvBatch {
+		end := min(start+kvBatch, len(items))
 		batch := items[start:end]
 
 		byItem, err := fetchBatchTransactions(ctx, conn, batch)
@@ -455,7 +454,7 @@ func run(ctx context.Context, srcKV redis.UniversalClient, dstKV redis.Universal
 			return fmt.Errorf("batch %d-%d: %w", start, end, err)
 		}
 		neededHashes := collectNeededBodyHashes(batch, byItem)
-		bodies, err := fetchBodies(ctx, srcKV, conn, neededHashes, batchSize, pause)
+		bodies, err := fetchBodies(ctx, srcKV, conn, neededHashes)
 		if err != nil {
 			return fmt.Errorf("batch %d-%d bodies: %w", start, end, err)
 		}
@@ -472,11 +471,7 @@ func run(ctx context.Context, srcKV redis.UniversalClient, dstKV redis.Universal
 			batchEvents = append(batchEvents, evs...)
 		}
 
-		var outWriter io.Writer
-		if outBuf != nil {
-			outWriter = outBuf
-		}
-		applied, skipped, err := writeEventBatch(ctx, dstKV, outWriter, batchEvents, batchSize, pause)
+		applied, skipped, err := writeEventBatch(ctx, dstKV, batchEvents)
 		if err != nil {
 			return fmt.Errorf("batch %d-%d write: %w", start, end, err)
 		}
@@ -488,14 +483,8 @@ func run(ctx context.Context, srcKV redis.UniversalClient, dstKV redis.Universal
 			log.Printf("processed %d/%d items: events=%d applied=%d skipped_existing=%d failed_items=%d",
 				end, len(items), totalEvents, totalApplied, totalSkipped, failedItems)
 		}
-		if pause > 0 && end < len(items) {
-			time.Sleep(pause)
-		}
-	}
-
-	if outBuf != nil {
-		if err := outBuf.Flush(); err != nil {
-			return fmt.Errorf("flush -out: %w", err)
+		if end < len(items) {
+			time.Sleep(kvPause)
 		}
 	}
 

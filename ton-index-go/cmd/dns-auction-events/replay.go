@@ -229,6 +229,7 @@ func replayItemTransactions(itemAddr, collectionAddr string, params networkParam
 					endTime:      endTime,
 				}
 				events = append(events, models.DNSAuctionEvent{
+					SchemaVersion:  1,
 					SourceMcSeqno:  tx.McSeqno,
 					TxHash:         models.HashType(tx.Hash),
 					TxLt:           tx.Lt,
@@ -266,6 +267,7 @@ func replayItemTransactions(itemAddr, collectionAddr string, params networkParam
 					}
 				}
 				events = append(events, models.DNSAuctionEvent{
+					SchemaVersion:  1,
 					SourceMcSeqno:  tx.McSeqno,
 					TxHash:         models.HashType(tx.Hash),
 					TxLt:           tx.Lt,
@@ -340,6 +342,7 @@ func replayItemTransactions(itemAddr, collectionAddr string, params networkParam
 
 		if claimEv != nil || releaseEv != nil || bidEv != nil {
 			events = append(events, models.DNSAuctionEvent{
+				SchemaVersion:  1,
 				SourceMcSeqno:  tx.McSeqno,
 				TxHash:         models.HashType(tx.Hash),
 				TxLt:           tx.Lt,

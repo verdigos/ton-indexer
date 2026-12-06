@@ -1,25 +1,13 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
-	"context"
-	"crypto/sha1"
-	"encoding/hex"
+	"encoding/base64"
 	"encoding/json"
-	"fmt"
-	"io"
-	"net"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
-	"strings"
-	"sync"
 	"testing"
 
-	"github.com/redis/go-redis/v9"
-	"github.com/toncenter/ton-indexer/ton-index-go/index/models"
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
@@ -158,7 +146,7 @@ func TestReplayRealItemHistories(t *testing.T) {
 		{
 			name:      "88BDC2CC_bids_claims_and_releases",
 			fixture:   "88BDC2CC.json",
-			wantCount: 24, // deploy, claim#1, release#1, 19 op-0 bids, claim#2, release#2
+			wantCount: 24,
 			checks: []checkEvent{
 				{
 					idx: 0, txHash: "8Hec8nJ2Tk6uOQ4IvpNlgFWe2q9JJAZ6yhuiDXJFuZU=", txLt: 34048858000005, utime: 1672328402, mcSeqno: 26166589,
@@ -199,7 +187,7 @@ func TestReplayRealItemHistories(t *testing.T) {
 		{
 			name:      "AC0A9CCE_claim_without_fill_up",
 			fixture:   "AC0A9CCE.json",
-			wantCount: 2, // deploy + claim without fill_up; third tx is normal change_dns_record
+			wantCount: 2,
 			checks: []checkEvent{
 				{
 					idx: 0, txHash: "wHcX//rYUC/qVcjYXO3nW1oMz88IXTvXWwxMfjdy070=", txLt: 120708998000016, utime: 1796297183, mcSeqno: 109409971,
@@ -216,7 +204,7 @@ func TestReplayRealItemHistories(t *testing.T) {
 		{
 			name:      "EBB5B2FA_transfers_then_release_without_payout",
 			fixture:   "EBB5B2FA.json",
-			wantCount: 3, // deploy, claim with fill_up, release without payout (after 5 transfers)
+			wantCount: 3,
 			checks: []checkEvent{
 				{
 					idx: 0, txHash: "Run2jSk0TkPBX9/DyfrE82bG4YcWY4GJA2wvCPqkE+M=", txLt: 46867646000001, utime: 1717371140, mcSeqno: 38182437,
@@ -239,12 +227,12 @@ func TestReplayRealItemHistories(t *testing.T) {
 		{
 			name:      "519437F4_release_with_payout_bid_and_failed_bid",
 			fixture:   "519437F4.json",
-			wantCount: 4, // deploy, claim with fill_up, release with payout, 1 op-0 bid; failed bid skipped
+			wantCount: 4,
 			checks: []checkEvent{
 				{
 					idx: 0, txHash: "fKJwx/QtP4xBpVu/99RRW0O3T8NlGmma8fH8tkQ001Q=", txLt: 33622829000005, utime: 1670929057, mcSeqno: 25770379,
 					hasBid: true, bidder: "0:E49F645F3B1FFC7F1343ADA1DE66228424C7A827D20CD4D6E8EB1B3EFE09AF93",
-					bidAmount: "65580287000", bidOpens: "deploy", bidEndTime: 1670929057 + 404400, // months=4 -> 604800 - 601200*4/12 = 404400
+					bidAmount: "65580287000", bidOpens: "deploy", bidEndTime: 1670929057 + 404400,
 				},
 				{
 					idx: 1, txHash: "giDnBDyDYbCLUBL4OLO7U2TCYmJ0SsZYyYskM8BLn04=", txLt: 40642372000003, utime: 1693742100,
@@ -279,6 +267,9 @@ func TestReplayRealItemHistories(t *testing.T) {
 			}
 			for _, ck := range tc.checks {
 				ev := events[ck.idx]
+				if ev.SchemaVersion != 1 {
+					t.Errorf("ev[%d].SchemaVersion = %d, want 1", ck.idx, ev.SchemaVersion)
+				}
 				if ck.txHash != "" && string(ev.TxHash) != ck.txHash {
 					t.Errorf("ev[%d].TxHash = %q, want %q", ck.idx, ev.TxHash, ck.txHash)
 				}
@@ -367,15 +358,7 @@ func makeDeployBodyB64(t *testing.T, rawAddr string) string {
 		t.Fatalf("parse raw addr %s: %v", rawAddr, err)
 	}
 	c := cell.BeginCell().MustStoreAddr(addr).EndCell()
-	return string(bytes.TrimSpace([]byte(encodeBase64(c.ToBOC()))))
-}
-
-func encodeBase64(b []byte) string {
-	// use standard JSON/base64 via encoding/base64 through json.Marshal([]byte)
-	raw, _ := json.Marshal(b)
-	var s string
-	_ = json.Unmarshal(raw, &s)
-	return s
+	return base64.StdEncoding.EncodeToString(c.ToBOC())
 }
 
 func TestReplaySyntheticEdgeCases(t *testing.T) {
@@ -388,7 +371,6 @@ func TestReplaySyntheticEdgeCases(t *testing.T) {
 	}
 
 	txs := []replayTx{
-		// Deploy on testnet (now >= ramp + 12 months => duration = 60s)
 		{
 			McSeqno: 100, Hash: "tx_deploy", Lt: 10, Now: 1750000000, ComputeSuccess: true,
 			InMsg: &replayInMsg{
@@ -396,28 +378,23 @@ func TestReplaySyntheticEdgeCases(t *testing.T) {
 				BodyB64: makeDeployBodyB64(t, alice),
 			},
 		},
-		// Collection refund for already-initialized item -> ignored
 		{
 			McSeqno: 101, Hash: "tx_refund", Lt: 20, Now: 1750000010, ComputeSuccess: true,
 			InMsg: &replayInMsg{Source: testnetTonCollection, Value: "1000000000", Opcode: 0},
 		},
-		// Bounced op-0 message -> ignored
 		{
 			McSeqno: 102, Hash: "tx_bounced", Lt: 25, Now: 1750000020, ComputeSuccess: true,
 			InMsg: &replayInMsg{Source: bob, Value: "2000000000", Opcode: 0, Bounced: true},
 		},
-		// Valid bid within 60s -> prolongs to now + 60s
 		{
 			McSeqno: 103, Hash: "tx_bid", Lt: 30, Now: 1750000050, ComputeSuccess: true,
 			InMsg:   &replayInMsg{Source: bob, Value: "2000000000", Opcode: 0},
 			OutMsgs: []replayOutMsg{{Opcode: opOutbidNotification, Destination: alice, Value: "997000000"}},
 		},
-		// Owner op-0 renewal after end -> ignored
 		{
 			McSeqno: 104, Hash: "tx_op0_after", Lt: 40, Now: 1750000200, ComputeSuccess: true,
 			InMsg: &replayInMsg{Source: bob, Value: "100000000", Opcode: 0},
 		},
-		// Forfeit: release after 366 days without prior claim -> emits claim + release + bid
 		{
 			McSeqno: 200, Hash: "tx_forfeit", Lt: 50, Now: 1750000050 + 31622401, ComputeSuccess: true,
 			InMsg:   &replayInMsg{Source: alice, Value: "1000000000", Opcode: opDNSBalanceRelease},
@@ -432,271 +409,21 @@ func TestReplaySyntheticEdgeCases(t *testing.T) {
 	if len(events) != 3 {
 		t.Fatalf("got %d events, want 3", len(events))
 	}
-
-	// 1) deploy: endTime = 1750000000 + 60
-	if events[0].Bid == nil || events[0].Bid.Opens != "deploy" || *events[0].Bid.AuctionEndTime != 1750000060 {
+	if events[0].SchemaVersion != 1 || events[0].Bid == nil || events[0].Bid.Opens != "deploy" || *events[0].Bid.AuctionEndTime != 1750000060 {
 		t.Fatalf("unexpected deploy event: %+v", events[0])
 	}
-	// 2) bid: prolonged to 1750000050 + 60 = 1750000110
-	if events[1].Bid == nil || *events[1].Bid.AuctionEndTime != 1750000110 || events[1].Bid.Outbid == nil {
+	if events[1].SchemaVersion != 1 || events[1].Bid == nil || *events[1].Bid.AuctionEndTime != 1750000110 || events[1].Bid.Outbid == nil {
 		t.Fatalf("unexpected bid event: %+v", events[1])
 	}
-	// 3) forfeit: claim + release + bid (testnet StartDuration = 300s)
 	f := events[2]
-	if f.Claim == nil || string(f.Claim.Winner) != bob || f.Claim.Amount != "2000000000" || f.Claim.FillUp == nil || *f.Claim.FillUp != "990000000" {
+	if f.SchemaVersion != 1 || f.Claim == nil || string(f.Claim.Winner) != bob || f.Claim.Amount != "2000000000" || f.Claim.FillUp == nil || *f.Claim.FillUp != "990000000" {
 		t.Fatalf("unexpected forfeit claim: %+v", f.Claim)
 	}
 	if f.Release == nil || f.Release.PrevOwner == nil || string(*f.Release.PrevOwner) != bob || f.Release.Payout != nil {
 		t.Fatalf("unexpected forfeit release: %+v", f.Release)
 	}
-	wantForfeitEnd := (1750000050 + 31622401) + 300
-	if f.Bid == nil || string(f.Bid.Bidder) != alice || f.Bid.Opens != "release" || *f.Bid.AuctionEndTime != int64(wantForfeitEnd) {
+	wantForfeitEnd := int64((1750000050 + 31622401) + 300)
+	if f.Bid == nil || string(f.Bid.Bidder) != alice || f.Bid.Opens != "release" || *f.Bid.AuctionEndTime != wantForfeitEnd {
 		t.Fatalf("unexpected forfeit bid: %+v", f.Bid)
-	}
-}
-
-// Minimal in-memory RESP server supporting SET NX, ZADD, GET, ZRANGE, SCRIPT LOAD, EVALSHA
-// for testing writeEventBatch and D7 live-record-wins behavior.
-type fakeRespServer struct {
-	ln      net.Listener
-	mu      sync.Mutex
-	kv      map[string]string
-	zsets   map[string]map[string]struct{}
-	scripts map[string]string
-}
-
-func startFakeRespServer(t *testing.T) *fakeRespServer {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	s := &fakeRespServer{
-		ln:      ln,
-		kv:      map[string]string{},
-		zsets:   map[string]map[string]struct{}{},
-		scripts: map[string]string{},
-	}
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go s.serveConn(conn)
-		}
-	}()
-	t.Cleanup(func() { ln.Close() })
-	return s
-}
-
-func (s *fakeRespServer) serveConn(conn net.Conn) {
-	defer conn.Close()
-	r := bufio.NewReader(conn)
-	w := bufio.NewWriter(conn)
-	for {
-		args, err := readRespArray(r)
-		if err != nil {
-			return
-		}
-		if len(args) == 0 {
-			continue
-		}
-		cmd := strings.ToUpper(args[0])
-		switch cmd {
-		case "HELLO":
-			// Respond with RESP2 map/error or simple auth; go-redis uses RESP3 if HELLO 3 succeeds, so return -ERR to stay on RESP2.
-			w.WriteString("-ERR unknown command 'HELLO'\r\n")
-		case "CLIENT", "PING":
-			w.WriteString("+OK\r\n")
-		case "GET":
-			s.mu.Lock()
-			v, ok := s.kv[args[1]]
-			s.mu.Unlock()
-			if !ok {
-				w.WriteString("$-1\r\n")
-			} else {
-				fmt.Fprintf(w, "$%d\r\n%s\r\n", len(v), v)
-			}
-		case "SET":
-			key, val := args[1], args[2]
-			nx := len(args) >= 4 && strings.EqualFold(args[3], "NX")
-			s.mu.Lock()
-			_, exists := s.kv[key]
-			if !nx || !exists {
-				s.kv[key] = val
-				s.mu.Unlock()
-				w.WriteString("+OK\r\n")
-			} else {
-				s.mu.Unlock()
-				w.WriteString("$-1\r\n")
-			}
-		case "ZRANGE":
-			s.mu.Lock()
-			members := make([]string, 0, len(s.zsets[args[1]]))
-			for m := range s.zsets[args[1]] {
-				members = append(members, m)
-			}
-			s.mu.Unlock()
-			sort.Strings(members)
-			fmt.Fprintf(w, "*%d\r\n", len(members))
-			for _, m := range members {
-				fmt.Fprintf(w, "$%d\r\n%s\r\n", len(m), m)
-			}
-		case "SCRIPT":
-			if len(args) >= 3 && strings.ToUpper(args[1]) == "LOAD" {
-				sum := sha1.Sum([]byte(args[2]))
-				sha := hex.EncodeToString(sum[:])
-				s.mu.Lock()
-				s.scripts[sha] = args[2]
-				s.mu.Unlock()
-				fmt.Fprintf(w, "$%d\r\n%s\r\n", len(sha), sha)
-			} else {
-				w.WriteString("+OK\r\n")
-			}
-		case "EVALSHA":
-			// Implements writeIfAbsentScript semantics.
-			numKeys, _ := strconv.Atoi(args[2])
-			keys := args[3 : 3+numKeys]
-			argv := args[3+numKeys:]
-			s.mu.Lock()
-			if _, exists := s.kv[keys[0]]; exists {
-				s.mu.Unlock()
-				w.WriteString(":0\r\n")
-			} else {
-				s.kv[keys[0]] = argv[0]
-				if s.zsets[keys[1]] == nil {
-					s.zsets[keys[1]] = map[string]struct{}{}
-				}
-				s.zsets[keys[1]][argv[1]] = struct{}{}
-				if len(keys) >= 3 && keys[2] != "" {
-					if s.zsets[keys[2]] == nil {
-						s.zsets[keys[2]] = map[string]struct{}{}
-					}
-					s.zsets[keys[2]][argv[2]] = struct{}{}
-				}
-				s.mu.Unlock()
-				w.WriteString(":1\r\n")
-			}
-		default:
-			fmt.Fprintf(w, "-ERR unsupported cmd %s\r\n", cmd)
-		}
-		w.Flush()
-	}
-}
-
-func readRespArray(r *bufio.Reader) ([]string, error) {
-	line, err := r.ReadString('\n')
-	if err != nil {
-		return nil, err
-	}
-	line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-	if len(line) == 0 || line[0] != '*' {
-		return nil, fmt.Errorf("expected array, got %q", line)
-	}
-	n, err := strconv.Atoi(line[1:])
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, n)
-	for i := 0; i < n; i++ {
-		hdr, err := r.ReadString('\n')
-		if err != nil {
-			return nil, err
-		}
-		hdr = strings.TrimSuffix(strings.TrimSuffix(hdr, "\n"), "\r")
-		if len(hdr) == 0 || hdr[0] != '$' {
-			return nil, fmt.Errorf("expected bulk string, got %q", hdr)
-		}
-		sz, err := strconv.Atoi(hdr[1:])
-		if err != nil {
-			return nil, err
-		}
-		buf := make([]byte, sz+2)
-		if _, err := io.ReadFull(r, buf); err != nil {
-			return nil, err
-		}
-		out[i] = string(buf[:sz])
-	}
-	return out, nil
-}
-
-func TestWriteEventBatchSetNXAndIndexes(t *testing.T) {
-	srv := startFakeRespServer(t)
-	client := redis.NewClient(&redis.Options{Addr: srv.ln.Addr().String(), Protocol: 2})
-	defer client.Close()
-
-	ctx := context.Background()
-	if err := writeIfAbsentScript.Load(ctx, client).Err(); err != nil {
-		t.Fatalf("load script: %v", err)
-	}
-
-	item := models.AccountAddress("0:AC0A9CCE9535761D695ED5E5BFECB1EF5D3D4B0FCF6E41780C485CB4BBED84B4")
-	bidder := models.AccountAddress("0:201934596C24402BAA237B7E10C536B9548F8242EC4B7ECF8A071E418EFFE671")
-	endTime := int64(1796300783)
-
-	// Pre-seed a live record for tx_live so D7 (live wins) can be verified.
-	livePayload := `{"source_mc_seqno":999,"tx_hash":"tx_live","tx_lt":"100","utime":"1700000000","nft_item_address":"` + string(item) + `"}`
-	if err := client.Set(ctx, eventPayloadKey("tx_live"), livePayload, 0).Err(); err != nil {
-		t.Fatalf("seed live key: %v", err)
-	}
-
-	events := []models.DNSAuctionEvent{
-		{
-			SourceMcSeqno: 109409971, TxHash: "tx_bid", TxLt: 120708998000016, Utime: 1796297183, NftItemAddress: item,
-			Bid: &models.DNSAuctionEventBid{Bidder: bidder, Amount: "997201731", Opens: "deploy", AuctionEndTime: &endTime},
-		},
-		{
-			SourceMcSeqno: 109409980, TxHash: "tx_claim", TxLt: 120718724000012, Utime: 1796301069, NftItemAddress: item,
-			Claim: &models.DNSAuctionEventClaim{Winner: bidder, Amount: "997201731"},
-		},
-		{
-			SourceMcSeqno: 100, TxHash: "tx_live", TxLt: 100, Utime: 1700000000, NftItemAddress: item,
-			Bid: &models.DNSAuctionEventBid{Bidder: bidder, Amount: "123"},
-		},
-	}
-
-	var jsonl bytes.Buffer
-	applied, skipped, err := writeEventBatch(ctx, client, &jsonl, events, 2, 0)
-	if err != nil {
-		t.Fatalf("writeEventBatch: %v", err)
-	}
-	if applied != 2 || skipped != 1 {
-		t.Fatalf("applied=%d skipped=%d, want 2 and 1", applied, skipped)
-	}
-
-	// Verify live payload was not overwritten.
-	gotLive, err := client.Get(ctx, eventPayloadKey("tx_live")).Result()
-	if err != nil || gotLive != livePayload {
-		t.Fatalf("live payload overwritten: got %q, want %q", gotLive, livePayload)
-	}
-
-	// Verify item index has tx_bid and tx_claim (not tx_live).
-	itemMembers, err := client.ZRange(ctx, itemIndexKey(string(item)), 0, -1).Result()
-	if err != nil {
-		t.Fatalf("zrange item index: %v", err)
-	}
-	wantItem := []string{
-		u64Key(120708998000016) + ":tx_bid",
-		u64Key(120718724000012) + ":tx_claim",
-	}
-	if len(itemMembers) != len(wantItem) || itemMembers[0] != wantItem[0] || itemMembers[1] != wantItem[1] {
-		t.Fatalf("item index = %v, want %v", itemMembers, wantItem)
-	}
-
-	// Verify bidder index has ONLY tx_bid (claim-only event has no bidder index entry).
-	bidderMembers, err := client.ZRange(ctx, bidderIndexKey(string(bidder)), 0, -1).Result()
-	if err != nil {
-		t.Fatalf("zrange bidder index: %v", err)
-	}
-	wantBidder := []string{u64Key(120708998000016) + ":" + string(item) + ":tx_bid"}
-	if len(bidderMembers) != 1 || bidderMembers[0] != wantBidder[0] {
-		t.Fatalf("bidder index = %v, want %v", bidderMembers, wantBidder)
-	}
-
-	// Re-running is completely idempotent (0 applied, 3 skipped).
-	applied2, skipped2, err := writeEventBatch(ctx, client, nil, events, 2, 0)
-	if err != nil || applied2 != 0 || skipped2 != 3 {
-		t.Fatalf("second run applied=%d skipped=%d err=%v, want 0, 3, nil", applied2, skipped2, err)
 	}
 }

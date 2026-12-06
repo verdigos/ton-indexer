@@ -23,6 +23,8 @@ func encodeDNSAuctionCursor(sortValue int64, item models.AccountAddress) string 
 	return encodeDNSAuctionCursorMember(padDecimalString(strconv.FormatInt(sortValue, 10), 20) + ":" + string(item))
 }
 
+const dnsMissingFillUpSortKey = "18446744073709551615"
+
 func decodeDNSAuctionCursor(cursor string) (string, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(cursor)
 	if err != nil {
@@ -36,9 +38,6 @@ func decodeDNSAuctionCursor(cursor string) (string, error) {
 		if c < '0' || c > '9' {
 			return "", fmt.Errorf("invalid after cursor")
 		}
-	}
-	if _, err := strconv.ParseInt(member[:20], 10, 64); err != nil {
-		return "", fmt.Errorf("invalid after cursor")
 	}
 	return member, nil
 }
@@ -99,6 +98,15 @@ func dnsRecordAddressList(records []models.DNSRecord) []models.AccountAddress {
 }
 
 func (db *DbClient) QueryDNSRecords(req models.DNSRecordsRequest, settings models.RequestSettings) ([]models.DNSRecord, models.AddressBook, *string, error) {
+	if req.WalletAddress != nil && len(*req.WalletAddress) == 0 {
+		req.WalletAddress = nil
+	}
+	if req.Domain != nil && len(*req.Domain) == 0 {
+		req.Domain = nil
+	}
+	if req.Owner != nil && len(*req.Owner) == 0 {
+		req.Owner = nil
+	}
 	lim_req := req.GetLimitParams()
 	ctx, cancel_ctx := context.WithTimeout(context.Background(), settings.Timeout)
 	defer cancel_ctx()
@@ -179,15 +187,11 @@ func (db *DbClient) QueryDNSRecords(req models.DNSRecordsRequest, settings model
 			if err != nil {
 				return nil, nil, nil, models.IndexError{Code: 422, Message: err.Error()}
 			}
-			cursorTime, err := strconv.ParseInt(member[:20], 10, 64)
-			if err != nil {
-				return nil, nil, nil, models.IndexError{Code: 422, Message: "invalid after cursor"}
-			}
-			query += fmt.Sprintf(` AND (COALESCE(d.last_fill_up_time, 0), d.nft_item_address::text) > ($%d, $%d)`, len(args)+1, len(args)+2)
-			args = append(args, cursorTime, member[21:])
+			query += fmt.Sprintf(` AND (COALESCE(d.last_fill_up_time, `+dnsMissingFillUpSortKey+`), d.nft_item_address::text) > ($%d::numeric, $%d)`, len(args)+1, len(args)+2)
+			args = append(args, member[:20], member[21:])
 		}
 		query += `
-        ORDER BY COALESCE(d.last_fill_up_time, 0) ASC, d.nft_item_address ASC ` + limit_query
+        ORDER BY COALESCE(d.last_fill_up_time, ` + dnsMissingFillUpSortKey + `) ASC, d.nft_item_address ASC ` + limit_query
 	case len(req.NftItemAddress) > 0:
 		filterStr := filterByArray("d.nft_item_address", req.NftItemAddress)
 		query = baseSelect + `
@@ -235,11 +239,11 @@ func (db *DbClient) QueryDNSRecords(req models.DNSRecordsRequest, settings model
 	var nextCursor *string
 	if req.Owner != nil && int32(len(records)) == limit && len(records) > 0 {
 		last := records[len(records)-1]
-		lastTime := int64(0)
+		lastTime := dnsMissingFillUpSortKey
 		if last.LastFillUpTime != nil {
-			lastTime = *last.LastFillUpTime
+			lastTime = strconv.FormatInt(*last.LastFillUpTime, 10)
 		}
-		cursor := encodeDNSAuctionCursor(lastTime, last.NftItemAddress)
+		cursor := encodeDNSAuctionCursorMember(padDecimalString(lastTime, 20) + ":" + string(last.NftItemAddress))
 		nextCursor = &cursor
 	}
 
@@ -617,7 +621,8 @@ func buildDNSAuctionParticipation(
 			status = "lost"
 		}
 	default:
-		ended := a.closed || (a.auctionEndTime != nil && *a.auctionEndTime <= now)
+		// Contract auction_complete = now() > auction_end_time (nft-item.fc:155).
+		ended := a.closed || (a.auctionEndTime != nil && now > *a.auctionEndTime)
 		if ended {
 			if isWinner {
 				status = "won"

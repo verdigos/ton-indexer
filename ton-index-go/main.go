@@ -711,12 +711,15 @@ func GetDNSRecords(c *fiber.Ctx) error {
 	if req.WalletAddress != nil && len(*req.WalletAddress) == 0 {
 		req.WalletAddress = nil
 	}
+	if req.Domain != nil && len(*req.Domain) == 0 {
+		req.Domain = nil
+	}
 	if req.Owner != nil && len(*req.Owner) == 0 {
 		req.Owner = nil
 	}
 
 	hasWallet := req.WalletAddress != nil
-	hasDomain := req.Domain != nil && len(*req.Domain) > 0
+	hasDomain := req.Domain != nil
 	hasOwner := req.Owner != nil
 	hasItems := len(req.NftItemAddress) > 0
 
