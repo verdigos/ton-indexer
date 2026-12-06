@@ -652,26 +652,22 @@ private:
         return a->lt < b->lt;
       });
 
-      const schema::Transaction* first_effective = nullptr;
-      for (const auto* tx : txs) {
-        if (is_effective_dns_tx(*tx)) {
-          first_effective = tx;
-          break;
-        }
-      }
-      if (!first_effective) {
+      if (std::none_of(txs.begin(), txs.end(), [](const auto* tx) { return is_effective_dns_tx(*tx); })) {
         continue;
       }
 
+      // Only the state before the item's first transaction in the block is in the cell DB.
+      // Failed transactions before the first effective one never change the data.
+      const schema::Transaction* first_tx = txs.front();
       DnsItemState seed;
-      if (first_effective->orig_status != schema::AccountStatus::nonexist &&
-          first_effective->orig_status != schema::AccountStatus::uninit) {
+      if (first_tx->orig_status != schema::AccountStatus::nonexist &&
+          first_tx->orig_status != schema::AccountStatus::uninit) {
         if (!block_->cell_db_reader_) {
           LOG(DEBUG) << "Failed to load DNS item seed for " << convert::to_raw_address(item_addr)
                      << ": cell_db_reader not available";
           continue;
         }
-        auto data_r = load_account_data_cell(*block_->cell_db_reader_, first_effective->account_state_hash_before);
+        auto data_r = load_account_data_cell(*block_->cell_db_reader_, first_tx->account_state_hash_before);
         if (data_r.is_error()) {
           LOG(DEBUG) << "Failed to load DNS item seed for " << convert::to_raw_address(item_addr) << ": "
                      << data_r.move_as_error();
