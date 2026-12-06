@@ -86,13 +86,13 @@ func TestParseDnsEditContentDetails(t *testing.T) {
 }
 
 func TestDnsEditContentActionVersioning(t *testing.T) {
-	for _, shortcut := range []string{"latest", "v6", "dns", "dns.v2"} {
+	for _, shortcut := range []string{"latest", "v7", "dns", "dns.v2"} {
 		expanded := models.ExpandActionTypeShortcuts([]string{shortcut})
 		if !slices.Contains(expanded, "dns_edit_content") {
 			t.Fatalf("expected shortcut %q to include dns_edit_content", shortcut)
 		}
 	}
-	for _, shortcut := range []string{"v1", "v5"} {
+	for _, shortcut := range []string{"v1", "v6"} {
 		expanded := models.ExpandActionTypeShortcuts([]string{shortcut})
 		if slices.Contains(expanded, "dns_edit_content") {
 			t.Fatalf("expected shortcut %q not to include dns_edit_content", shortcut)
