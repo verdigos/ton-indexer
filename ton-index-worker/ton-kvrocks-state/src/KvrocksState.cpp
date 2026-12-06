@@ -975,6 +975,7 @@ std::string build_payload(const PreparedDnsEntryRow& row) {
     json_put_common(obj, row.source_mc_seqno);
     json_put_address(obj, "nft_item_address", row.nft_item_address);
     json_put_optional_address(obj, "nft_item_owner", row.nft_item_owner);
+    json_put_optional_address(obj, "real_owner", row.real_owner);
     json_put_string(obj, "domain", row.domain);
     json_put_optional_address(obj, "dns_next_resolver", row.dns_next_resolver);
     json_put_optional_address(obj, "dns_wallet", row.dns_wallet);
@@ -997,6 +998,53 @@ std::string build_payload(const PreparedDnsWalletWriterRow& row) {
     json_put_u64_string(obj, "write_lt", row.write_lt);
     json_put_hash(obj, "write_tx_hash", row.write_tx_hash);
     json_put_string(obj, "write_op", row.write_op);
+  });
+}
+
+std::string build_payload(const PreparedDnsAuctionEventRow& row) {
+  return build_json_payload([&](td::JsonObjectScope& obj) {
+    json_put_common(obj, row.source_mc_seqno);
+    json_put_hash(obj, "tx_hash", row.tx_hash);
+    json_put_u64_string(obj, "tx_lt", row.tx_lt);
+    json_put_u64_string(obj, "utime", row.utime);
+    json_put_address(obj, "nft_item_address", row.nft_item_address);
+    if (row.claim) {
+      json_put_raw_json(obj, "claim", build_json_payload([&](td::JsonObjectScope& claim_obj) {
+        json_put_address(claim_obj, "winner", row.claim->winner);
+        json_put_int256(claim_obj, "amount", row.claim->amount);
+        if (row.claim->fill_up.not_null()) {
+          json_put_int256(claim_obj, "fill_up", row.claim->fill_up);
+        }
+      }));
+    }
+    if (row.release) {
+      json_put_raw_json(obj, "release", build_json_payload([&](td::JsonObjectScope& release_obj) {
+        if (row.release->prev_owner) {
+          json_put_address(release_obj, "prev_owner", *row.release->prev_owner);
+        }
+        if (row.release->payout.not_null()) {
+          json_put_int256(release_obj, "payout", row.release->payout);
+        }
+      }));
+    }
+    if (row.bid) {
+      json_put_raw_json(obj, "bid", build_json_payload([&](td::JsonObjectScope& bid_obj) {
+        json_put_address(bid_obj, "bidder", row.bid->bidder);
+        json_put_int256(bid_obj, "amount", row.bid->amount);
+        if (row.bid->opens) {
+          json_put_string(bid_obj, "opens", *row.bid->opens);
+        }
+        if (row.bid->auction_end_time) {
+          json_put_u64_string(bid_obj, "auction_end_time", *row.bid->auction_end_time);
+        }
+        if (row.bid->outbid) {
+          json_put_raw_json(bid_obj, "outbid", build_json_payload([&](td::JsonObjectScope& outbid_obj) {
+            json_put_address(outbid_obj, "address", row.bid->outbid->address);
+            json_put_int256(outbid_obj, "amount", row.bid->outbid->amount);
+          }));
+        }
+      }));
+    }
   });
 }
 
@@ -1322,10 +1370,27 @@ std::vector<KvrocksIndexEntry> build_indexes(const PreparedDnsEntryRow& row) {
     }
   }
   if (row.max_bid_address && row.auction_end_time) {
-    // Index active auctions by bidder and end time. Lua cleanup removes the old
-    // member when the auction changes or is claimed.
+    const auto end_member = u64_key(*row.auction_end_time) + ":" + id;
     add_lex_index(indexes, "dns_entries", "bidder:" + address_key(*row.max_bid_address) + ":by_auction_end_time",
-                  u64_key(*row.auction_end_time) + ":" + id);
+                  end_member);
+    add_lex_index(indexes, "dns_entries", "auctions:by_auction_end_time", end_member);
+  }
+  if (row.real_owner) {
+    add_lex_index(indexes, "dns_entries", "real_owner:" + address_key(*row.real_owner) + ":by_last_fill_up_time",
+                  u64_key(row.last_fill_up_time.value_or(0)) + ":" + id);
+  }
+  return indexes;
+}
+
+std::vector<KvrocksIndexEntry> build_indexes(const PreparedDnsAuctionEventRow& row) {
+  std::vector<KvrocksIndexEntry> indexes;
+  const auto tx_hash = hash_key(row.tx_hash);
+  const auto item = address_key(row.nft_item_address);
+  const auto lt = u64_key(row.tx_lt);
+  add_lex_index(indexes, "dns_auction_events", "nft_item:" + item + ":by_lt", lt + ":" + tx_hash);
+  if (row.bid) {
+    add_lex_index(indexes, "dns_auction_events", "bidder:" + address_key(row.bid->bidder) + ":by_lt",
+                  lt + ":" + item + ":" + tx_hash);
   }
   return indexes;
 }
@@ -1537,6 +1602,104 @@ PreparedNftItemRow parse_nft_item_payload(std::string payload) {
   };
 }
 
+td::RefInt256 parse_optional_int256_field(td::JsonObject& obj, td::Slice field) {
+  auto field_r = obj.extract_optional_field(field, td::JsonValue::Type::Null);
+  if (field_r.is_error()) {
+    throw make_parse_error("Failed to parse payload optional int field", field_r.move_as_error());
+  }
+  auto value = field_r.move_as_ok();
+  if (value.type() == td::JsonValue::Type::Null) {
+    return {};
+  }
+  if (value.type() != td::JsonValue::Type::String) {
+    throw std::runtime_error("payload optional int field must be a string or null");
+  }
+  auto parsed = td::dec_string_to_int256(value.get_string().str());
+  if (parsed.is_null()) {
+    throw std::runtime_error("Invalid payload optional int field");
+  }
+  return parsed;
+}
+
+std::optional<std::uint64_t> parse_optional_u64_string_field(td::JsonObject& obj, td::Slice field) {
+  auto field_r = obj.extract_optional_field(field, td::JsonValue::Type::Null);
+  if (field_r.is_error()) {
+    throw make_parse_error("Failed to parse payload optional uint64 field", field_r.move_as_error());
+  }
+  auto value = field_r.move_as_ok();
+  if (value.type() == td::JsonValue::Type::Null) {
+    return std::nullopt;
+  }
+  if (value.type() != td::JsonValue::Type::String) {
+    throw std::runtime_error("payload optional uint64 field must be a string or null");
+  }
+  return static_cast<std::uint64_t>(std::stoull(value.get_string().str()));
+}
+
+std::optional<td::Bits256> parse_optional_bits256_base64_field(td::JsonObject& obj, td::Slice field) {
+  auto field_r = obj.extract_optional_field(field, td::JsonValue::Type::Null);
+  if (field_r.is_error()) {
+    throw make_parse_error("Failed to parse payload optional hash field", field_r.move_as_error());
+  }
+  auto value = field_r.move_as_ok();
+  if (value.type() == td::JsonValue::Type::Null) {
+    return std::nullopt;
+  }
+  if (value.type() != td::JsonValue::Type::String) {
+    throw std::runtime_error("payload optional hash field must be a string or null");
+  }
+  auto decoded_r = td::base64_decode(value.get_string().str());
+  if (decoded_r.is_error()) {
+    throw make_parse_error("Failed to decode payload optional hash field", decoded_r.move_as_error());
+  }
+  auto decoded = decoded_r.move_as_ok();
+  if (decoded.size() != 32) {
+    throw std::runtime_error("payload optional hash field has invalid length");
+  }
+  td::Bits256 bits;
+  bits.as_slice().copy_from(td::Slice(decoded.data(), decoded.size()));
+  return bits;
+}
+
+PreparedDnsEntryRow parse_dns_entry_payload(std::string payload) {
+  auto json_r = td::json_decode(td::MutableSlice(payload));
+  if (json_r.is_error()) {
+    throw make_parse_error("Failed to parse dns_entries payload", json_r.move_as_error());
+  }
+  auto json = json_r.move_as_ok();
+  if (json.type() != td::JsonValue::Type::Object) {
+    throw std::runtime_error("dns_entries payload is not a JSON object");
+  }
+  auto& obj = json.get_object();
+
+  auto address_r = obj.get_required_string_field("nft_item_address");
+  if (address_r.is_error()) {
+    throw make_parse_error("Failed to parse dns_entries payload nft_item_address", address_r.move_as_error());
+  }
+  auto domain_r = obj.get_required_string_field("domain");
+  if (domain_r.is_error()) {
+    throw make_parse_error("Failed to parse dns_entries payload domain", domain_r.move_as_error());
+  }
+
+  return PreparedDnsEntryRow{
+    .nft_item_address = parse_raw_address_or_throw(address_r.move_as_ok(), "Invalid dns_entries payload"),
+    .nft_item_owner = parse_optional_address_field(obj, "nft_item_owner"),
+    .real_owner = parse_optional_address_field(obj, "real_owner"),
+    .domain = domain_r.move_as_ok(),
+    .dns_next_resolver = parse_optional_address_field(obj, "dns_next_resolver"),
+    .dns_wallet = parse_optional_address_field(obj, "dns_wallet"),
+    .dns_site_adnl = parse_optional_bits256_base64_field(obj, "dns_site_adnl"),
+    .dns_storage_bag_id = parse_optional_bits256_base64_field(obj, "dns_storage_bag_id"),
+    .max_bid_address = parse_optional_address_field(obj, "max_bid_address"),
+    .max_bid_amount = parse_optional_int256_field(obj, "max_bid_amount"),
+    .auction_end_time = parse_optional_u64_string_field(obj, "auction_end_time"),
+    .last_fill_up_time = parse_optional_u64_string_field(obj, "last_fill_up_time"),
+    .last_transaction_lt = parse_u64_string_field(obj, "last_transaction_lt"),
+    .destroyed = parse_optional_bool_field(obj, "destroyed"),
+    .source_mc_seqno = parse_u32_field(obj, "source_mc_seqno"),
+  };
+}
+
 struct NftRealOwnerCorrection {
   block::StdAddress owner_contract;
   block::StdAddress nft_address;
@@ -1651,18 +1814,33 @@ void append_batch_nft_repair_rows_from_resolvers(sw::redis::Redis& redis, const 
     throw std::runtime_error("Kvrocks resolver MGET reply count mismatch");
   }
 
+  std::unordered_map<block::StdAddress, std::size_t> dns_row_by_address;
+  for (std::size_t i = 0; i < batch.dns_entries.size(); ++i) {
+    if (!batch.dns_entries[i].destroyed) {
+      dns_row_by_address[batch.dns_entries[i].nft_item_address] = i;
+    }
+  }
+
   for (std::size_t i = 0; i < resolver_values.size(); ++i) {
     if (!resolver_values[i] || resolver_values[i]->empty()) {
       continue;
     }
     const auto& row = batch.nft_items[row_indexes[i]];
     auto real_owner = parse_raw_address_or_throw(*resolver_values[i], "Invalid NFT real_owner resolver");
-    if (row.real_owner && address_key(*row.real_owner) == address_key(real_owner)) {
-      continue;
+    if (!row.real_owner || address_key(*row.real_owner) != address_key(real_owner)) {
+      auto repaired = row;
+      repaired.real_owner = real_owner;
+      repair_batch.nft_items.push_back(std::move(repaired));
     }
-    auto repaired = row;
-    repaired.real_owner = std::move(real_owner);
-    repair_batch.nft_items.push_back(std::move(repaired));
+    auto dns_it = dns_row_by_address.find(row.address);
+    if (dns_it != dns_row_by_address.end()) {
+      const auto& dns_row = batch.dns_entries[dns_it->second];
+      if (!dns_row.real_owner || address_key(*dns_row.real_owner) != address_key(real_owner)) {
+        auto repaired_dns = dns_row;
+        repaired_dns.real_owner = real_owner;
+        repair_batch.dns_entries.push_back(std::move(repaired_dns));
+      }
+    }
   }
 }
 
@@ -1673,9 +1851,13 @@ void append_existing_nft_repair_rows_from_sales(sw::redis::Redis& redis, const S
   }
 
   std::vector<std::string> nft_payload_keys;
+  std::vector<std::string> dns_payload_keys;
   nft_payload_keys.reserve(corrections.size());
+  dns_payload_keys.reserve(corrections.size());
   for (const auto& correction : corrections) {
-    nft_payload_keys.push_back(kvrocks_payload_key("nft_items", address_key(correction.nft_address)));
+    const auto item_id = address_key(correction.nft_address);
+    nft_payload_keys.push_back(kvrocks_payload_key("nft_items", item_id));
+    dns_payload_keys.push_back(kvrocks_payload_key("dns_entries", item_id));
   }
 
   std::vector<sw::redis::OptionalString> nft_payloads;
@@ -1685,23 +1867,33 @@ void append_existing_nft_repair_rows_from_sales(sw::redis::Redis& redis, const S
     throw std::runtime_error("Kvrocks nft_items MGET reply count mismatch");
   }
 
+  std::vector<sw::redis::OptionalString> dns_payloads;
+  dns_payloads.reserve(dns_payload_keys.size());
+  redis.mget(dns_payload_keys.begin(), dns_payload_keys.end(), std::back_inserter(dns_payloads));
+  if (dns_payloads.size() != dns_payload_keys.size()) {
+    throw std::runtime_error("Kvrocks dns_entries MGET reply count mismatch");
+  }
+
   for (std::size_t i = 0; i < nft_payloads.size(); ++i) {
-    if (!nft_payloads[i]) {
-      continue;
-    }
-    auto row = parse_nft_item_payload(*nft_payloads[i]);
-    if (row.destroyed) {
-      continue;
-    }
     const auto& correction = corrections[i];
-    if (!row.owner_address || address_key(*row.owner_address) != address_key(correction.owner_contract)) {
-      continue;
+    if (nft_payloads[i]) {
+      auto row = parse_nft_item_payload(*nft_payloads[i]);
+      if (!row.destroyed && row.owner_address &&
+          address_key(*row.owner_address) == address_key(correction.owner_contract) &&
+          (!row.real_owner || address_key(*row.real_owner) != address_key(correction.real_owner))) {
+        row.real_owner = correction.real_owner;
+        repair_batch.nft_items.push_back(std::move(row));
+      }
     }
-    if (row.real_owner && address_key(*row.real_owner) == address_key(correction.real_owner)) {
-      continue;
+    if (dns_payloads[i]) {
+      auto dns_row = parse_dns_entry_payload(*dns_payloads[i]);
+      if (!dns_row.destroyed && dns_row.nft_item_owner &&
+          address_key(*dns_row.nft_item_owner) == address_key(correction.owner_contract) &&
+          (!dns_row.real_owner || address_key(*dns_row.real_owner) != address_key(correction.real_owner))) {
+        dns_row.real_owner = correction.real_owner;
+        repair_batch.dns_entries.push_back(std::move(dns_row));
+      }
     }
-    row.real_owner = correction.real_owner;
-    repair_batch.nft_items.push_back(std::move(row));
   }
 }
 
@@ -1711,13 +1903,14 @@ void repair_nft_real_owners(sw::redis::Redis& redis, const StateBatch& batch) {
   StateBatch repair_batch;
   append_batch_nft_repair_rows_from_resolvers(redis, batch, repair_batch);
   append_existing_nft_repair_rows_from_sales(redis, batch, repair_batch);
-  if (repair_batch.nft_items.empty()) {
+  if (repair_batch.nft_items.empty() && repair_batch.dns_entries.empty()) {
     return;
   }
 
   KvrocksBatchWriter writer(redis, repair_batch);
   writer.write();
-  LOG(INFO) << "Repaired " << repair_batch.nft_items.size() << " NFT real_owner rows in Kvrocks";
+  LOG(INFO) << "Repaired " << repair_batch.nft_items.size() << " NFT and " << repair_batch.dns_entries.size()
+            << " DNS real_owner rows in Kvrocks";
 }
 
 }  // namespace
@@ -2019,6 +2212,7 @@ PreparedDnsEntryRow make_destroyed_dns_entry_row(const DestroyedAccountState& st
   return {
     .nft_item_address = state.address,
     .nft_item_owner = std::nullopt,
+    .real_owner = std::nullopt,
     .domain = "",
     .dns_next_resolver = std::nullopt,
     .dns_wallet = std::nullopt,
@@ -2718,6 +2912,7 @@ StateBatch prepare_point_state_batch(const std::vector<PointStateData>& data,
         batch.dns_entries.push_back({
           .nft_item_address = value.address,
           .nft_item_owner = value.owner_address,
+          .real_owner = real_owner,
           .domain = value.dns_entry->domain,
           .dns_next_resolver = value.dns_entry->next_resolver,
           .dns_wallet = value.dns_entry->wallet,
@@ -3174,6 +3369,10 @@ void KvrocksBatchWriter::write_once() {
   for (const auto& row : batch_.dns_wallet_writers) {
     queue_set_current("dns_wallet_writers", address_key(row.nft_item_address), row.source_mc_seqno,
                       build_payload(row));
+  }
+  for (const auto& row : batch_.dns_auction_events) {
+    queue_set_indexed_once("dns_auction_events", hash_key(row.tx_hash), row.source_mc_seqno,
+                           build_payload(row), build_indexes(row));
   }
   queue_indexed_interface_current_rows(batch_.dns_entries, "dns_entries", [](const auto& row) {
     return address_key(row.nft_item_address);
@@ -3784,6 +3983,22 @@ void repair_nft_real_owners_with_script_reload(sw::redis::Redis& redis, const St
     load_kvrocks_scripts(redis);
     repair_nft_real_owners(redis, batch);
   }
+}
+
+std::string build_dns_entry_payload(const PreparedDnsEntryRow& row) {
+  return build_payload(row);
+}
+
+std::vector<KvrocksIndexEntry> build_dns_entry_indexes(const PreparedDnsEntryRow& row) {
+  return build_indexes(row);
+}
+
+std::string build_dns_auction_event_payload(const PreparedDnsAuctionEventRow& row) {
+  return build_payload(row);
+}
+
+std::vector<KvrocksIndexEntry> build_dns_auction_event_indexes(const PreparedDnsAuctionEventRow& row) {
+  return build_indexes(row);
 }
 
 }  // namespace kvrocks_state

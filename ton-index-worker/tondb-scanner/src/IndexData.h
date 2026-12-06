@@ -756,6 +756,41 @@ struct DnsWalletWrite {
   uint32_t op;
 };
 
+struct DnsAuctionClaim {
+  block::StdAddress winner;
+  td::RefInt256 amount;
+  td::RefInt256 fill_up;
+};
+
+struct DnsAuctionRelease {
+  std::optional<block::StdAddress> prev_owner;
+  td::RefInt256 payout;
+};
+
+struct DnsAuctionOutbid {
+  block::StdAddress address;
+  td::RefInt256 amount;
+};
+
+struct DnsAuctionBid {
+  block::StdAddress bidder;
+  td::RefInt256 amount;
+  std::optional<std::string> opens;
+  std::optional<uint64_t> auction_end_time;
+  std::optional<DnsAuctionOutbid> outbid;
+};
+
+struct DnsAuctionEvent {
+  td::Bits256 transaction_hash;
+  uint64_t transaction_lt{0};
+  uint32_t transaction_now{0};
+  uint32_t mc_seqno{0};
+  block::StdAddress nft_item_address;
+  std::optional<DnsAuctionClaim> claim;
+  std::optional<DnsAuctionRelease> release;
+  std::optional<DnsAuctionBid> bid;
+};
+
 struct GetGemsNftAuctionData {
   block::StdAddress address;
   bool end;
@@ -924,6 +959,7 @@ using BlockchainEvent = std::variant<JettonTransfer,
                                      JettonBurn,
                                      NFTTransfer,
                                      DnsWalletWrite,
+                                     DnsAuctionEvent,
                                      NominatorPoolEvent,
                                      NominatorPoolValidatorEvent,
                                      ValidatorEvent>;
