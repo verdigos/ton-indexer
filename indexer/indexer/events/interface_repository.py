@@ -229,6 +229,10 @@ class InterfaceRepository(abc.ABC):
     async def get_interfaces(self, address: str) -> dict[str, dict]:
         pass
 
+    async def get_dns_auction_events(self, tx_hashes: list[str]) -> dict[str, dict]:
+        return {}
+
+
 
 class KvRocksRepository(InterfaceRepository):
     def __init__(self, interfaces: Dict[str, Dict[str, Dict]] = None):
@@ -329,6 +333,12 @@ class KvRocksRepository(InterfaceRepository):
         }
         self.interfaces.setdefault(address, {})[request] = result
         return result
+
+    async def get_dns_auction_events(self, tx_hashes: list[str]) -> dict[str, dict]:
+        if not tx_hashes or not kvrocks.is_enabled():
+            return {}
+        return await kvrocks.get_payloads("dns_auction_events", tx_hashes)
+
 
 
 class RedisInterfaceRepository(InterfaceRepository):

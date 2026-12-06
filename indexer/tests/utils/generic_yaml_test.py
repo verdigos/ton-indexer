@@ -133,7 +133,8 @@ async def run_test_case(case_name: str, case_data: Dict, traces_dir: Path):
     filename = traces_dir / f"{trace_id}.lz4"
     assert filename.exists(), f"Trace file not found: {filename}"
     trace, interfaces = load_trace_from_file(filename)
-    repository = TestInterfaceRepository(interfaces)
+    dns_auction_events = case_data.get("dns-auction-events")
+    repository = TestInterfaceRepository(interfaces, dns_auction_events=dns_auction_events)
     context.interface_repository.set(repository)
 
     assert trace_id, f"Missing trace-id for case {case_name}"

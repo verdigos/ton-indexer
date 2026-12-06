@@ -10,6 +10,7 @@ from indexer.events.blocks.core import Block
 from indexer.events.blocks.dns import (
     ChangeDnsRecordBlock,
     DeleteDnsRecordBlock,
+    DnsEditContentBlock,
     DnsRenewBlock,
 )
 from indexer.events.blocks.ethena_staking import EthenaWithdrawalRequestBlock, EthenaDepositBlock
@@ -658,7 +659,13 @@ def _fill_tonstakers_deposit_action(block: TONStakersDepositBlock, action: Actio
 def _fill_dns_renew_action(block: DnsRenewBlock, action: Action):
     action.source = _addr(block.data['source'])
     action.destination = _addr(block.data['destination'])
-    action.asset = _addr(block.data['collection_address'])
+    action.asset = _addr(block.data.get('collection_address'))
+
+
+def _fill_dns_edit_content_action(block: DnsEditContentBlock, action: Action):
+    action.source = _addr(block.data['source'])
+    action.destination = _addr(block.data['destination'])
+    action.asset = _addr(block.data.get('collection_address'))
 
 def _fill_tonstakers_withdraw_request_action(block: TONStakersWithdrawRequestBlock, action: Action):
     action.source = _addr(_dget(block.data, 'source'))
@@ -1400,11 +1407,17 @@ def _fill_dns_release(block: DnsReleaseBlock, action: Action):
     action.source = _addr(_dget(data, 'source'))
     action.destination = _addr(_dget(data, 'nft_address'))
     action.asset = _addr(_dget(data, 'nft_collection'))
+    prev_owner = _addr(_dget(data, 'prev_owner')) if (isinstance(data, dict) and 'prev_owner' in data) or hasattr(data, 'prev_owner') else None
+    payout_amount = _value(_dget(data, 'payout_amount')) if (isinstance(data, dict) and 'payout_amount' in data) or hasattr(data, 'payout_amount') else None
     action.nft_transfer_data = {
         'query_id': _dget(data, 'query_id'),
         'nft_item_index': _dget(data, 'nft_index'),
+        'real_prev_owner': prev_owner,
+        'payout_amount': payout_amount,
     }
     action.value = _value(_dget(data, 'value'))
+    if prev_owner is not None:
+        action.accounts.append(prev_owner)
 
 def _fill_ethena_withdrawal_request(block: EthenaWithdrawalRequestBlock, action: Action):
     # dual-access via _dget: legacy EthenaWithdrawalRequestData dataclass OR the
@@ -1534,6 +1547,8 @@ def block_to_action(block: Block, trace_id: str, trace: Trace) -> Action:
             _fill_delete_dns_record_action(block, action)
         case 'renew_dns':
             _fill_dns_renew_action(block, action)
+        case 'dns_edit_content':
+            _fill_dns_edit_content_action(block, action)
         case "tonstakers_deposit":
             _fill_tonstakers_deposit_action(block, action)
         case "tonstakers_withdraw_request":
