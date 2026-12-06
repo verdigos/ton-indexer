@@ -506,11 +506,6 @@ StateBatch prepare_point_state_batch(const std::vector<PointStateData>& data,
                                      std::uint32_t source_mc_seqno,
                                      std::int32_t max_data_depth);
 
-std::string build_dns_entry_payload(const PreparedDnsEntryRow& row);
-std::vector<KvrocksIndexEntry> build_dns_entry_indexes(const PreparedDnsEntryRow& row);
-std::string build_dns_auction_event_payload(const PreparedDnsAuctionEventRow& row);
-std::vector<KvrocksIndexEntry> build_dns_auction_event_indexes(const PreparedDnsAuctionEventRow& row);
-
 void load_kvrocks_scripts(sw::redis::Redis& redis);
 bool is_kvrocks_no_script_error(const std::exception& e);
 void repair_nft_real_owners_with_script_reload(sw::redis::Redis& redis, const StateBatch& batch);

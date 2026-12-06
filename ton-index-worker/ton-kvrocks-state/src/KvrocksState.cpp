@@ -666,14 +666,6 @@ std::string hash_key(const td::Bits256& hash) {
   return to_bits256_base64(hash);
 }
 
-std::string nft_real_owner_resolver_id(const block::StdAddress& owner_contract, const block::StdAddress& nft_address) {
-  return address_key(owner_contract) + ":" + address_key(nft_address);
-}
-
-std::string nft_real_owner_resolver_payload(const std::optional<block::StdAddress>& real_owner) {
-  return real_owner ? address_key(*real_owner) : std::string();
-}
-
 std::string pad_unsigned_decimal(std::string value, std::size_t width) {
   if (value.size() >= width) {
     return value;
@@ -1376,8 +1368,9 @@ std::vector<KvrocksIndexEntry> build_indexes(const PreparedDnsEntryRow& row) {
     add_lex_index(indexes, "dns_entries", "auctions:by_auction_end_time", end_member);
   }
   if (row.real_owner) {
+    // Rows without last_fill_up_time sort last in soonest-expiry-first order.
     add_lex_index(indexes, "dns_entries", "real_owner:" + address_key(*row.real_owner) + ":by_last_fill_up_time",
-                  u64_key(row.last_fill_up_time.value_or(0)) + ":" + id);
+                  u64_key(row.last_fill_up_time.value_or(std::numeric_limits<std::uint64_t>::max())) + ":" + id);
   }
   return indexes;
 }
@@ -1708,12 +1701,12 @@ struct NftRealOwnerCorrection {
 };
 
 std::vector<NftRealOwnerCorrection> collect_nft_real_owner_corrections(const StateBatch& batch) {
-  std::map<std::string, NftRealOwnerCorrection> corrections;
+  std::map<std::pair<std::string, std::string>, NftRealOwnerCorrection> corrections;
   for (const auto& row : batch.getgems_nft_sales) {
     if (row.destroyed || !row.nft_owner_address) {
       continue;
     }
-    corrections[nft_real_owner_resolver_id(row.address, row.nft_address)] = {
+    corrections[{address_key(row.address), address_key(row.nft_address)}] = {
       .owner_contract = row.address,
       .nft_address = row.nft_address,
       .real_owner = *row.nft_owner_address,
@@ -1724,7 +1717,7 @@ std::vector<NftRealOwnerCorrection> collect_nft_real_owner_corrections(const Sta
     if (row.destroyed || !row.nft_owner) {
       continue;
     }
-    corrections[nft_real_owner_resolver_id(row.address, row.nft_addr)] = {
+    corrections[{address_key(row.address), address_key(row.nft_addr)}] = {
       .owner_contract = row.address,
       .nft_address = row.nft_addr,
       .real_owner = *row.nft_owner,
@@ -1740,78 +1733,62 @@ std::vector<NftRealOwnerCorrection> collect_nft_real_owner_corrections(const Sta
   return result;
 }
 
-void write_nft_real_owner_resolvers(sw::redis::Redis& redis, const StateBatch& batch) {
-  auto pipeline = redis.pipeline(false);
-  std::size_t pending = 0;
-
-  auto flush = [&]() {
-    if (pending == 0) {
-      return;
-    }
-    auto replies = pipeline.exec();
-    if (replies.size() != pending) {
-      throw std::runtime_error("Kvrocks NFT real_owner resolver pipeline reply count mismatch");
-    }
-    for (std::size_t i = 0; i < replies.size(); ++i) {
-      replies.get<long long>(i);
-    }
-    pending = 0;
-  };
-
-  auto queue_resolver = [&](const block::StdAddress& owner_contract, const block::StdAddress& nft_address,
-                            const std::optional<block::StdAddress>& real_owner,
-                            std::uint32_t source_mc_seqno) {
-    const auto id = nft_real_owner_resolver_id(owner_contract, nft_address);
-    const auto key = kvrocks_key("nft_real_owner_resolvers", id);
-    const auto payload_key = kvrocks_payload_key("nft_real_owner_resolvers", id);
-    pipeline.evalsha(kvrocks_set_current_script_sha(), {key, payload_key},
-                     {std::to_string(source_mc_seqno), nft_real_owner_resolver_payload(real_owner)});
-    ++pending;
-    if (pending >= KVROCKS_PIPELINE_FLUSH_SIZE) {
-      flush();
-    }
-  };
-
-  for (const auto& row : batch.getgems_nft_sales) {
-    if (row.destroyed) {
-      continue;
-    }
-    queue_resolver(row.address, row.nft_address, row.nft_owner_address, row.source_mc_seqno);
+std::optional<block::StdAddress> extract_sale_contract_real_owner(std::string payload, td::Slice nft_field,
+                                                                  td::Slice owner_field,
+                                                                  const block::StdAddress& expected_nft) {
+  auto json_r = td::json_decode(td::MutableSlice(payload));
+  if (json_r.is_error()) {
+    throw make_parse_error("Failed to parse sale contract payload", json_r.move_as_error());
   }
-  for (const auto& row : batch.getgems_nft_auctions) {
-    if (row.destroyed) {
-      continue;
-    }
-    queue_resolver(row.address, row.nft_addr, row.nft_owner, row.source_mc_seqno);
+  auto json = json_r.move_as_ok();
+  if (json.type() != td::JsonValue::Type::Object) {
+    throw std::runtime_error("sale contract payload is not a JSON object");
   }
-
-  flush();
+  auto& obj = json.get_object();
+  if (parse_optional_bool_field(obj, "destroyed")) {
+    return std::nullopt;
+  }
+  auto nft_addr = parse_optional_address_field(obj, nft_field);
+  if (!nft_addr || address_key(*nft_addr) != address_key(expected_nft)) {
+    return std::nullopt;
+  }
+  return parse_optional_address_field(obj, owner_field);
 }
 
-void append_batch_nft_repair_rows_from_resolvers(sw::redis::Redis& redis, const StateBatch& batch, StateBatch& repair_batch) {
+void append_batch_nft_repair_rows(sw::redis::Redis& redis, const StateBatch& batch, StateBatch& repair_batch) {
   std::vector<std::size_t> row_indexes;
-  std::vector<std::string> resolver_keys;
+  std::vector<std::string> sale_keys;
+  std::vector<std::string> auction_keys;
   row_indexes.reserve(batch.nft_items.size());
-  resolver_keys.reserve(batch.nft_items.size());
+  sale_keys.reserve(batch.nft_items.size());
+  auction_keys.reserve(batch.nft_items.size());
 
   for (std::size_t i = 0; i < batch.nft_items.size(); ++i) {
     const auto& row = batch.nft_items[i];
     if (row.destroyed || !row.owner_address) {
       continue;
     }
+    const auto owner_id = address_key(*row.owner_address);
     row_indexes.push_back(i);
-    resolver_keys.push_back(kvrocks_payload_key(
-        "nft_real_owner_resolvers", nft_real_owner_resolver_id(*row.owner_address, row.address)));
+    sale_keys.push_back(kvrocks_payload_key("getgems_nft_sales", owner_id));
+    auction_keys.push_back(kvrocks_payload_key("getgems_nft_auctions", owner_id));
   }
-  if (resolver_keys.empty()) {
+  if (row_indexes.empty()) {
     return;
   }
 
-  std::vector<sw::redis::OptionalString> resolver_values;
-  resolver_values.reserve(resolver_keys.size());
-  redis.mget(resolver_keys.begin(), resolver_keys.end(), std::back_inserter(resolver_values));
-  if (resolver_values.size() != resolver_keys.size()) {
-    throw std::runtime_error("Kvrocks resolver MGET reply count mismatch");
+  std::vector<sw::redis::OptionalString> sale_values;
+  sale_values.reserve(sale_keys.size());
+  redis.mget(sale_keys.begin(), sale_keys.end(), std::back_inserter(sale_values));
+  if (sale_values.size() != sale_keys.size()) {
+    throw std::runtime_error("Kvrocks getgems_nft_sales MGET reply count mismatch");
+  }
+
+  std::vector<sw::redis::OptionalString> auction_values;
+  auction_values.reserve(auction_keys.size());
+  redis.mget(auction_keys.begin(), auction_keys.end(), std::back_inserter(auction_values));
+  if (auction_values.size() != auction_keys.size()) {
+    throw std::runtime_error("Kvrocks getgems_nft_auctions MGET reply count mismatch");
   }
 
   std::unordered_map<block::StdAddress, std::size_t> dns_row_by_address;
@@ -1821,23 +1798,29 @@ void append_batch_nft_repair_rows_from_resolvers(sw::redis::Redis& redis, const 
     }
   }
 
-  for (std::size_t i = 0; i < resolver_values.size(); ++i) {
-    if (!resolver_values[i] || resolver_values[i]->empty()) {
+  for (std::size_t i = 0; i < row_indexes.size(); ++i) {
+    const auto& row = batch.nft_items[row_indexes[i]];
+    std::optional<block::StdAddress> real_owner;
+    if (sale_values[i]) {
+      real_owner = extract_sale_contract_real_owner(*sale_values[i], "nft_address", "nft_owner_address", row.address);
+    }
+    if (!real_owner && auction_values[i]) {
+      real_owner = extract_sale_contract_real_owner(*auction_values[i], "nft_addr", "nft_owner", row.address);
+    }
+    if (!real_owner) {
       continue;
     }
-    const auto& row = batch.nft_items[row_indexes[i]];
-    auto real_owner = parse_raw_address_or_throw(*resolver_values[i], "Invalid NFT real_owner resolver");
-    if (!row.real_owner || address_key(*row.real_owner) != address_key(real_owner)) {
+    if (!row.real_owner || address_key(*row.real_owner) != address_key(*real_owner)) {
       auto repaired = row;
-      repaired.real_owner = real_owner;
+      repaired.real_owner = *real_owner;
       repair_batch.nft_items.push_back(std::move(repaired));
     }
     auto dns_it = dns_row_by_address.find(row.address);
     if (dns_it != dns_row_by_address.end()) {
       const auto& dns_row = batch.dns_entries[dns_it->second];
-      if (!dns_row.real_owner || address_key(*dns_row.real_owner) != address_key(real_owner)) {
+      if (!dns_row.real_owner || address_key(*dns_row.real_owner) != address_key(*real_owner)) {
         auto repaired_dns = dns_row;
-        repaired_dns.real_owner = real_owner;
+        repaired_dns.real_owner = *real_owner;
         repair_batch.dns_entries.push_back(std::move(repaired_dns));
       }
     }
@@ -1898,10 +1881,8 @@ void append_existing_nft_repair_rows_from_sales(sw::redis::Redis& redis, const S
 }
 
 void repair_nft_real_owners(sw::redis::Redis& redis, const StateBatch& batch) {
-  write_nft_real_owner_resolvers(redis, batch);
-
   StateBatch repair_batch;
-  append_batch_nft_repair_rows_from_resolvers(redis, batch, repair_batch);
+  append_batch_nft_repair_rows(redis, batch, repair_batch);
   append_existing_nft_repair_rows_from_sales(redis, batch, repair_batch);
   if (repair_batch.nft_items.empty() && repair_batch.dns_entries.empty()) {
     return;
@@ -3983,22 +3964,6 @@ void repair_nft_real_owners_with_script_reload(sw::redis::Redis& redis, const St
     load_kvrocks_scripts(redis);
     repair_nft_real_owners(redis, batch);
   }
-}
-
-std::string build_dns_entry_payload(const PreparedDnsEntryRow& row) {
-  return build_payload(row);
-}
-
-std::vector<KvrocksIndexEntry> build_dns_entry_indexes(const PreparedDnsEntryRow& row) {
-  return build_indexes(row);
-}
-
-std::string build_dns_auction_event_payload(const PreparedDnsAuctionEventRow& row) {
-  return build_payload(row);
-}
-
-std::vector<KvrocksIndexEntry> build_dns_auction_event_indexes(const PreparedDnsAuctionEventRow& row) {
-  return build_indexes(row);
 }
 
 }  // namespace kvrocks_state

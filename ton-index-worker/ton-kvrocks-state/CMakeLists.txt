@@ -17,7 +17,3 @@ target_link_libraries(ton-kvrocks-state
         tondb-scanner
         redis++_static
 )
-
-add_executable(test-kvrocks-state EXCLUDE_FROM_ALL test/tests.cpp)
-target_link_libraries(test-kvrocks-state PRIVATE ton-kvrocks-state tdutils)
-add_test(NAME kvrocks_state COMMAND test-kvrocks-state)

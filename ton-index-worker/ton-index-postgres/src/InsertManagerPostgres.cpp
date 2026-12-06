@@ -3268,6 +3268,11 @@ void InsertBatchPostgres::insert_kvrocks() {
     writer.write();
     exec_elapsed_millis = script_load_timer.elapsed() * 1e3 + writer.exec_elapsed_millis();
   }
+  // Repair reads kvrocks after this batch's writes so parallel item and sale batches see each other.
+  td::Timer repair_timer;
+  kvrocks_state::repair_nft_real_owners_with_script_reload(*kvrocks_, kvrocks_batch);
+  repair_timer.pause();
+  exec_elapsed_millis += repair_timer.elapsed() * 1e3;
   claim_kvrocks_written_ranges();
   kvrocks_timer.pause();
 
