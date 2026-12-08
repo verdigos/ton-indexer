@@ -3,21 +3,25 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+from pytoniq_core import Slice
+
 from indexer.core.database import NFTItem
 from indexer.events import context
 from indexer.events.blocks.basic_blocks import Block, TonTransferBlock, CallContractBlock
 from indexer.events.blocks.basic_matchers import BlockMatcher, GenericMatcher, BlockTypeMatcher, ContractMatcher
+from indexer.events.blocks.dns import (
+    DNS_COLLECTIONS,
+    DnsRenewBlock,
+    _is_dns_item,
+)
 from indexer.events.blocks.labels import labeled
 from indexer.events.blocks.messages import AuctionFillUp, DnsReleaseBalance
 from indexer.events.blocks.messages.getgems import get_sale_data, get_auction_data, SaleUpdateMessage
 from indexer.events.blocks.nft import NftTransferBlock, NftPurchaseBlock, NftPurchaseData
 from indexer.events.blocks.utils import AccountId, Amount
 from indexer.events.blocks.utils.block_utils import get_labeled
+from indexer.events.blocks.utils.tree_utils import EventNode
 from indexer.events.blocks.messages.nft import TeleitemStartAuction
-
-
-DNS_CODE_HASH = 'i1/8nr/TkGTY1fVuRlnIJrt1k5I/XKSHKL5NYK9vUfk='
-DNS_COLLECTION = '0:B774D95EB20543F186C06B371AB88AD704F7E256130CAF96189368A7D0CB6CCF'
 
 
 class AuctionBid(Block):
@@ -39,16 +43,64 @@ def _is_teleitem(data: dict|NFTItem):
         return True
     return False
 
-def _is_dns_item(data: dict|NFTItem):
-    if isinstance(data, NFTItem):
-        code_hash = data.code_hash
-        collection_address = data.collection_address
-    else:
-        code_hash = data.get('code_hash')
-        collection_address = data.get('collection_address')
-    if code_hash == DNS_CODE_HASH or collection_address == DNS_COLLECTION:
-        return True
-    return False
+
+# A payment to the .ton collection that deploys a new item is that item's first bid.
+class DnsFirstBidMatcher(BlockMatcher):
+    def __init__(self):
+        super().__init__(child_matcher=None, include_excess=False, include_bounces=False)
+
+    def test_self(self, block: Block) -> bool:
+        return (isinstance(block, TonTransferBlock)
+                and block.get_message().destination in DNS_COLLECTIONS
+                and not block.get_message().bounced
+                and block.event_nodes[0].get_opcode() == 0)
+
+    async def build_block(self, block: Block, other_blocks: list[Block]) -> list[Block]:
+        if block.failed or block.get_message().transaction.aborted:
+            return []
+
+        collection_address = block.get_message().destination
+        deploy_block: Block | None = None
+        for child in block.next_blocks:
+            msg = child.get_message()
+            tx = msg.transaction
+            if (len(child.contract_deployments) == 1
+                    and msg.source == collection_address
+                    and not msg.bounced
+                    and not child.failed
+                    and not tx.aborted
+                    and tx.orig_status not in ('active', 'frozen')
+                    and len(child.next_blocks) == 0):
+                deploy_block = child
+                break
+        if deploy_block is None:
+            return []
+
+        item_address = next(iter(deploy_block.contract_deployments)).as_str()
+        if deploy_block.get_message().destination != item_address:
+            return []
+
+        nft_item = await context.interface_repository.get().get_nft_item(item_address)
+        nft_collection = (
+            AccountId(nft_item.collection_address)
+            if nft_item is not None and nft_item.collection_address is not None
+            else AccountId(collection_address)
+        )
+        nft_item_index = nft_item.index if nft_item is not None else None
+
+        bid_block = AuctionBid({
+            'amount': Amount(deploy_block.get_message().value),
+            'bidder': AccountId(block.get_message().source),
+            'auction': AccountId(item_address),
+            'nft_address': AccountId(item_address),
+            'nft_collection': nft_collection,
+            'nft_item_index': nft_item_index,
+            'auction_type': 'fragment',
+        })
+        bid_block.failed = False
+        bid_block.merge_blocks([block, deploy_block])
+        return [bid_block]
+
 
 class AuctionBidMatcher(BlockMatcher):
     def __init__(self):
@@ -65,12 +117,11 @@ class AuctionBidMatcher(BlockMatcher):
         if len(block.contract_deployments) > 0:
             return []
 
-        if block.comment in ['cancel', 'finish', 'stop']:
-            return []
-
         bid_block = AuctionBid({})
 
         if 'NftAuction' in interfaces:
+            if block.comment in ['cancel', 'finish', 'stop']:
+                return []
             nft_address = interfaces['NftAuction']['nft_addr']
             nft_item = await context.interface_repository.get().get_nft_item(nft_address)
             data = {
@@ -88,14 +139,33 @@ class AuctionBidMatcher(BlockMatcher):
             bid_block.data = data
         elif 'NftItem' in interfaces and (_is_teleitem(interfaces['NftItem']) or _is_dns_item(interfaces['NftItem'])):
             nft_data = interfaces['NftItem']
-            if _is_dns_item(interfaces['NftItem']):
+            if _is_dns_item(nft_data):
                 has_outbid = False
                 for b in block.next_blocks:
                     if isinstance(b, CallContractBlock) and b.opcode == 0x557cea20:
                         has_outbid = True
                         break
                 if not has_outbid:
+                    msg = block.get_message()
+                    if (not msg.transaction.aborted
+                            and not msg.bounced
+                            and block.event_nodes[0].get_opcode() in (0, None)
+                            and msg.source not in DNS_COLLECTIONS):
+                        renew_block = DnsRenewBlock({
+                            'source': AccountId(msg.source),
+                            'destination': AccountId(msg.destination),
+                            'collection_address': (
+                                AccountId(nft_data['collection_address'])
+                                if nft_data.get('collection_address') is not None
+                                else None
+                            ),
+                        })
+                        renew_block.failed = False
+                        renew_block.merge_blocks([block])
+                        return [renew_block]
                     return []
+            elif block.comment in ['cancel', 'finish', 'stop']:
+                return []
             bid_block.data = {
                 'amount': Amount(block.event_nodes[0].message.value),
                 'bidder': AccountId(block.event_nodes[0].message.source),
@@ -109,7 +179,7 @@ class AuctionBidMatcher(BlockMatcher):
             return []
         bid_block.failed = block.failed
         bid_block.merge_blocks([block])
-        return [block]
+        return [bid_block]
 
 @dataclass
 class AuctionOutbidData:
@@ -538,8 +608,8 @@ class DnsPurchaseBlock(Block):
 
     data: NftPurchaseData
 
-    def __init__(self, data: NftPurchaseData):
-        super().__init__('dns_purchase', [], data)
+    def __init__(self, data: NftPurchaseData, nodes: list[EventNode] | None = None):
+        super().__init__('dns_purchase', nodes or [], data)
 
 
 class DnsPurchaseMatcher(BlockMatcher):
@@ -554,17 +624,23 @@ class DnsPurchaseMatcher(BlockMatcher):
     async def build_block(self, block: Block, other_blocks: list[Block]) -> list[Block]:
         call_contract_block = other_blocks[0]
         nft = await context.interface_repository.get().get_nft_item(block.get_message().source)
-        if nft is None or (nft.code_hash != DNS_CODE_HASH and nft.collection_address != DNS_COLLECTION):
+        if not _is_dns_item(nft):
             return []
         fill_up = AuctionFillUp(block.get_body())
 
+        parent_tx_hash = call_contract_block.get_message().transaction.hash
+        record = context.dns_auction_events.get().get(parent_tx_hash)
+        claim = record.get('claim') if record else None
+
+        new_owner = AccountId(claim['winner']) if claim else AccountId(call_contract_block.get_message().source)
+        price = Amount(int(claim['amount'])) if claim else Amount(block.get_message().value)
 
         new_block = DnsPurchaseBlock(NftPurchaseData(
             nft_address = AccountId(block.get_message().source),
             collection_address = AccountId(nft.collection_address),
             nft_index = nft.index,
             prev_owner = None,
-            new_owner = AccountId(call_contract_block.get_message().source),
+            new_owner = new_owner,
             query_id = fill_up.query_id,
             forward_amount = None,
             response_destination = None,
@@ -574,14 +650,14 @@ class DnsPurchaseMatcher(BlockMatcher):
             payout_comment_encrypted = None,
             payout_comment_encoded = None,
             payout_comment = None,
-            price = Amount(block.get_message().value),
+            price = price,
             real_prev_owner = None,
             marketplace = None,
             marketplace_address = None,
         ))
 
         new_block.merge_blocks([block])
-        new_block.failed = block.get_message().transaction.aborted
+        new_block.failed = call_contract_block.get_message().transaction.aborted
         return [new_block]
 
 @dataclass
@@ -592,6 +668,8 @@ class DnsReleaseData:
     nft_index: int
     source: AccountId
     value: Amount
+    prev_owner: Optional[AccountId] = None
+    payout_amount: Optional[Amount] = None
 
 class DnsReleaseBlock(Block):
     data: DnsReleaseData
@@ -608,10 +686,34 @@ class DnsReleaseMatcher(BlockMatcher):
 
     async def build_block(self, block: Block, other_blocks: list[Block]) -> list[Block]:
         nft = await context.interface_repository.get().get_nft_item(block.get_message().destination)
-        if nft is None or (nft.code_hash != DNS_CODE_HASH and nft.collection_address != DNS_COLLECTION):
+        if not _is_dns_item(nft):
             return []
 
         release_balance = DnsReleaseBalance(block.get_body())
+
+        payout_block: CallContractBlock | None = None
+        for child in block.next_blocks:
+            if (isinstance(child, CallContractBlock)
+                    and child.opcode == DnsReleaseBalance.opcode
+                    and child.get_message().source == block.get_message().destination
+                    and not child.get_message().bounced):
+                payout_block = child
+                break
+
+        prev_owner: AccountId | None = None
+        payout_amount: Amount | None = None
+        blocks_to_merge: list[Block] = [block]
+        if payout_block is not None:
+            prev_owner = AccountId(payout_block.get_message().destination)
+            payout_amount = Amount(payout_block.get_message().value)
+            blocks_to_merge.append(payout_block)
+        else:
+            tx_hash = block.get_message().transaction.hash
+            record = context.dns_auction_events.get().get(tx_hash)
+            release = record.get('release') if record else None
+            if release and release.get('prev_owner'):
+                prev_owner = AccountId(release['prev_owner'])
+
         new_block = DnsReleaseBlock(DnsReleaseData(
             nft_address=AccountId(block.get_message().destination),
             nft_collection=AccountId(nft.collection_address),
@@ -619,10 +721,130 @@ class DnsReleaseMatcher(BlockMatcher):
             query_id=release_balance.query_id,
             source=AccountId(block.get_message().source),
             value=Amount(block.get_message().value),
+            prev_owner=prev_owner,
+            payout_amount=payout_amount,
         ))
-        new_block.merge_blocks([block])
+        new_block.merge_blocks(blocks_to_merge)
         new_block.failed = block.get_message().transaction.aborted
         return [new_block]
+
+
+def _parse_query_id(node: EventNode) -> int | None:
+    if node.message is None or node.message.message_content is None or not node.message.message_content.body:
+        return None
+    try:
+        s = Slice.one_from_boc(node.message.message_content.body)
+        if s.remaining_bits >= 96:
+            s.load_uint(32)
+            return s.load_uint(64)
+    except Exception:
+        pass
+    return None
+
+
+# Loads the records of the trace's .ton item transactions that can claim or release.
+async def prefetch_dns_auction_events(root_node: EventNode) -> dict[str, dict]:
+    repo = context.interface_repository.get()
+    if repo is None:
+        return {}
+    tx_hashes: list[str] = []
+    stack = [root_node]
+    while stack:
+        ev = stack.pop()
+        stack.extend(ev.children)
+        if ev.is_tick_tock or ev.message is None:
+            continue
+        msg = ev.message
+        if msg.direction != 'in' or msg.source is None or msg.destination is None:
+            continue
+        if msg.bounced:
+            continue
+        tx = ev.get_tx()
+        if tx is None or tx.aborted:
+            continue
+        op = ev.get_opcode()
+        if op is None or op == 0:
+            continue
+        if msg.source in DNS_COLLECTIONS:
+            continue
+        interfaces = await repo.get_interfaces(msg.destination)
+        if interfaces and _is_dns_item(interfaces.get('NftItem')):
+            tx_hashes.append(tx.hash)
+    if not tx_hashes:
+        return {}
+    return await repo.get_dns_auction_events(tx_hashes)
+
+
+# Adds dns_purchase for each claim record the fill_up matcher did not cover; the carrier action stays.
+async def post_process_dns_claims(blocks: list[Block]) -> list[Block]:
+    records = context.dns_auction_events.get()
+    if not records:
+        return blocks
+
+    claim_records = {tx_hash: rec['claim'] for tx_hash, rec in records.items() if rec.get('claim')}
+    if not claim_records:
+        return blocks
+
+    existing_purchase_txs: set[str] = set()
+    for b in blocks:
+        if b.btype == 'dns_purchase':
+            for ev in b.event_nodes:
+                tx_h = ev.get_tx_hash()
+                if tx_h:
+                    existing_purchase_txs.add(tx_h)
+                if ev.parent is not None:
+                    parent_tx_h = ev.parent.get_tx_hash()
+                    if parent_tx_h:
+                        existing_purchase_txs.add(parent_tx_h)
+
+    claim_nodes: dict[str, EventNode] = {}
+    for b in blocks:
+        for ev in b.event_nodes:
+            if ev.is_tick_tock or ev.message is None or ev.message.direction != 'in':
+                continue
+            tx_h = ev.get_tx_hash()
+            if tx_h in claim_records and tx_h not in existing_purchase_txs and tx_h not in claim_nodes:
+                claim_nodes[tx_h] = ev
+
+    repo = context.interface_repository.get()
+    for tx_h, ev in claim_nodes.items():
+        claim = claim_records[tx_h]
+        winner = claim['winner']
+        amount = claim['amount']
+        item_addr = ev.message.destination
+        nft = await repo.get_nft_item(item_addr) if repo is not None else None
+        collection_addr = nft.collection_address if nft is not None else None
+        nft_index = nft.index if nft is not None else None
+        fill_up_val = claim.get('fill_up')
+        payout_amount = Amount(int(fill_up_val)) if fill_up_val is not None else None
+
+        purchase_block = DnsPurchaseBlock(
+            NftPurchaseData(
+                nft_address=AccountId(item_addr),
+                collection_address=AccountId(collection_addr) if collection_addr is not None else None,
+                nft_index=nft_index,
+                prev_owner=None,
+                new_owner=AccountId(winner),
+                query_id=_parse_query_id(ev),
+                forward_amount=None,
+                response_destination=None,
+                custom_payload=None,
+                forward_payload=None,
+                payout_amount=payout_amount,
+                payout_comment_encrypted=None,
+                payout_comment_encoded=None,
+                payout_comment=None,
+                price=Amount(int(amount)),
+                real_prev_owner=None,
+                marketplace=None,
+                marketplace_address=None,
+            ),
+            nodes=[ev],
+        )
+        purchase_block.failed = False
+        blocks.append(purchase_block)
+
+    return blocks
 
 @dataclass
 class UpdateSaleData:

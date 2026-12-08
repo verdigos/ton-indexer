@@ -8,8 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
 from indexer.core.database import Trace, Message, engine, MessageContent, Action
+from indexer.events import context
 from indexer.events.blocks.auction import (
     AuctionBidMatcher,
+    DnsFirstBidMatcher,
     NftPutOnSaleBlockMatcher,
     AuctionOutbidMatcher,
     NftCancelSaleMatcher,
@@ -19,7 +21,9 @@ from indexer.events.blocks.auction import (
     TeleitemCancelAuctionMatcher,
     DnsPurchaseMatcher,
     DnsReleaseMatcher,
-    UpdateSaleMatcher
+    UpdateSaleMatcher,
+    prefetch_dns_auction_events,
+    post_process_dns_claims,
 )
 from indexer.events.blocks.cocoon import (
     CocoonClientChangeSecretHashMatcher,
@@ -44,7 +48,7 @@ from indexer.events.blocks.basic_blocks import (
 )
 
 from indexer.events.blocks.core import Block
-from indexer.events.blocks.dns import ChangeDnsRecordMatcher
+from indexer.events.blocks.dns import ChangeDnsRecordMatcher, DnsEditContentMatcher
 from indexer.events.blocks.elections import (
     ElectionDepositStakeBlockMatcher,
     ElectionRecoverStakeBlockMatcher,
@@ -240,6 +244,7 @@ async def unwind_gasless_requests(blocks: list[Block]) -> list[Block]:
     return blocks
 
 matchers = [
+    DnsFirstBidMatcher(),
     NftMintBlockMatcher(),
     TONStakersDelayedWithdrawalMatcher(),
     DedustDepositBlockMatcher(),
@@ -263,8 +268,8 @@ matchers = [
     StonfiSwapBlockMatcher(),
     StonfiV2SwapBlockMatcher(),
     ToncoSwapBlockMatcher(),
-    DnsReleaseMatcher(),
     DnsPurchaseMatcher(),
+    DnsReleaseMatcher(),
     UpdateSaleMatcher(),
     NftTransferBlockMatcher(),
     TelegramNftPurchaseBlockMatcher(),
@@ -274,6 +279,7 @@ matchers = [
     TeleitemCancelAuctionMatcher(),
     NftDiscoveryBlockMatcher(),
     ChangeDnsRecordMatcher(),
+    DnsEditContentMatcher(),
     ElectionDepositStakeBlockMatcher(),
     ElectionRecoverStakeBlockMatcher(),
     SubscriptionBlockMatcher(),
@@ -349,6 +355,7 @@ matchers = [
 trace_post_processors = [
     post_process_dedust_liquidity,
     post_process_dedust_v2_liquidity,
+    post_process_dns_claims,
     unwind_nft_mints,
     unwind_deployments,
     unwind_gasless_requests
@@ -361,6 +368,8 @@ matchers_for_failed_externals = [
 async def process_event_async(trace: Trace) -> Block:
     try:
         node = to_tree(trace.transactions)
+        dns_records = await prefetch_dns_auction_events(node)
+        context.dns_auction_events.set(dns_records)
         root = Block('root', [])
         root.connect(init_block(node))
 
@@ -377,12 +386,16 @@ async def process_event_async(trace: Trace) -> Block:
         raise e
 
 async def process_event_async_with_postprocessing(trace: Trace) -> list[Block]:
-    block = await process_event_async(trace)
-    blocks = [block] + list(block.bfs_iter())
+    token = context.dns_auction_events.set({})
+    try:
+        block = await process_event_async(trace)
+        blocks = [block] + list(block.bfs_iter())
 
-    for post_processor in trace_post_processors:
-        blocks = await post_processor(blocks)
-    return blocks
+        for post_processor in trace_post_processors:
+            blocks = await post_processor(blocks)
+        return blocks
+    finally:
+        context.dns_auction_events.reset(token)
 
 
 async def try_process_unknown_event(trace: Trace) -> list[Block]:
