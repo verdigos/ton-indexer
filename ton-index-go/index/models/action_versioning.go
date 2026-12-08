@@ -64,6 +64,7 @@ var ActionTypeShortcuts = map[string][]string{
 	"v7": {
 		"v6",
 		"dns_edit_content",
+		"create_pq_keys",
 	},
 	"latest": {"v7"},
 	"staking": {
