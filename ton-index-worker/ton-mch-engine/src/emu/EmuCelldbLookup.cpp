@@ -90,6 +90,18 @@ Value EmuCelldbTier2::resolve(const std::string &kind, const block::StdAddress &
     return r.is_ok() ? r.move_as_ok() : Value::null();
   }
 
+  // NFT host functions pick the contract version by code hash, so tier 2 carries
+  // it as tier 1 does; zero means unknown.
+  td::Bits256 code_hash;
+  code_hash.set_zero();
+  if (st->code.not_null()) {
+    code_hash = td::Bits256{st->code->get_hash().bits()};
+  }
+  auto with_code_hash = [&code_hash](auto v) {
+    v.code_hash = code_hash;
+    return v;
+  };
+
   // Detectors that execute get-methods require config.
   std::optional<schema::BlockchainInterfaceV2> iface;
   switch (handler->second) {
@@ -99,7 +111,7 @@ Value EmuCelldbTier2::resolve(const std::string &kind, const block::StdAddress &
       }
       auto r = NftItemDetectorR::detect(addr, st->code, st->data, *shard_states_, config_);
       if (r.is_ok()) {
-        iface = to_v2(r.move_as_ok());
+        iface = with_code_hash(to_v2(r.move_as_ok()));
       }
       break;
     }
@@ -109,7 +121,7 @@ Value EmuCelldbTier2::resolve(const std::string &kind, const block::StdAddress &
       }
       auto r = GetGemsNftAuction::detect(addr, st->code, st->data, config_);
       if (r.is_ok()) {
-        iface = to_v2(r.move_as_ok());
+        iface = with_code_hash(to_v2(r.move_as_ok()));
       }
       break;
     }
@@ -146,12 +158,12 @@ Value EmuCelldbTier2::resolve(const std::string &kind, const block::StdAddress &
       }
       auto r = GetGemsNftFixPriceSale::detect(addr, st->code, st->data, config_);
       if (r.is_ok()) {
-        iface = to_v2(r.move_as_ok());
+        iface = with_code_hash(to_v2(r.move_as_ok()));
         break;
       }
       auto r4 = GetGemsNftFixPriceSaleV4::detect(addr, st->code, st->data, config_);
       if (r4.is_ok()) {
-        iface = to_v2(r4.move_as_ok());
+        iface = with_code_hash(to_v2(r4.move_as_ok()));
       }
       break;
     }

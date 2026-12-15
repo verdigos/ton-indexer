@@ -1247,6 +1247,26 @@
    "name": "TS Withdrawal request (raw NFT init)",
    "slug": "ts-withdrawal-request-raw-init",
    "note": "payout NFT item not in interfaces, so no nft_mint block forms"
+  },
+  "jqlgfCdWGuBk5NvhuRY_UgSmXICs98NDs45Ma7zISXw=": {
+   "group": "dedust-liquidities",
+   "name": "Withdraw TON and jetton",
+   "slug": "withdraw-ton-and-jetton"
+  },
+  "HLTHeEB4Avf_m7j55oVgh_u3lzUMEz_02d2K1H_FdZ8=": {
+   "group": "stonfi-v2-swaps",
+   "name": "Stonfi v2 provide liquidity TON and jetton",
+   "slug": "stonfi-v2-provide-liquidity-ton-and-jetton"
+  },
+  "1WHD7-G2i0XjbI2dCyx-YJS8NYKxXK32HGEh6haDCmM=": {
+   "group": "stonfi-v2-swaps",
+   "name": "Stonfi v2 provide liquidity to two pools in one message",
+   "slug": "stonfi-v2-provide-liquidity-to-two-pools-in-one-message"
+  },
+  "HkMUVGJ6B_nXaVNTDrwkgseWn7pZQDpH6bx2MSSa8Iw=": {
+   "group": "stonfi-v2-swaps",
+   "name": "Stonfi v2 provide liquidity refunded",
+   "slug": "stonfi-v2-provide-liquidity-refunded"
   }
  }
 }

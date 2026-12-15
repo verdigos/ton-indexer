@@ -825,3 +825,27 @@ cases:
                 amount_in: 14906060953
                 asset_out: null
                 amount_out: 3862006467
+  Withdraw TON and jetton:
+    trace-id: jqlgfCdWGuBk5NvhuRY_UgSmXICs98NDs45Ma7zISXw=
+    expected-actions:
+      - type: dex_withdraw_liquidity
+        values:
+          success: true
+          source: 0:0B7736CE17C039B049E8211DF7E96A6E704B1E27ED7CD3F875652F17A0A31B88 # sender
+          source_secondary: 0:AD7FF3E98F48924BEF4CFAA8FB4684A327BAFD6158143B2F1C473B597A8A77D0 # sender_wallet
+          destination: 0:3E5FFCA8DDFCF36C36C9FF46F31562AAB51B9914845AD6C26CBDE649D58A5588 # pool
+          asset: 0:3E5FFCA8DDFCF36C36C9FF46F31562AAB51B9914845AD6C26CBDE649D58A5588 # lp_asset
+          dex_withdraw_liquidity_data:
+            dex: dedust
+            lp_tokens_burnt: 94469759
+            is_refund: false
+            amount1: 3998126437
+            asset1_out: null
+            dex_wallet_1: 0:DAE153A74D894BBC32748198CD626E4F5DF4A69AD2FA56CE80FC2644B5708D20
+            dex_jetton_wallet_1: null
+            user_jetton_wallet_1: null
+            amount2: 3066834
+            asset2_out: 0:B113A994B5024A16719F69139328EB759596C38A25F59028B146FECDC3621DFE
+            dex_wallet_2: 0:18AA8E2EED51747DAE033C079B93883D941CAD8F65459F2EE9CD7474B6B8ED5D
+            dex_jetton_wallet_2: 0:88DAC67CCEADB9CAE6FAAC7118F05C0FA95DF36C2A92E686AC39D96310D0A387
+            user_jetton_wallet_2: 0:318AEA8591BD3E3145BDB3D9CB0E9D9E9B8B59E522B29A373E7BD96ADC740D1B

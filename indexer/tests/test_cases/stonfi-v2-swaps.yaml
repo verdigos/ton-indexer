@@ -283,3 +283,52 @@ cases:
             asset: 0:1F45A4F2BEEFF770A391E39EA16A220DE01021723AA48ED0AE70C50BD3C56544
           min_out_amount: null
           peer_swaps: []
+  Stonfi v2 provide liquidity TON and jetton:
+    trace-id: HLTHeEB4Avf_m7j55oVgh_u3lzUMEz_02d2K1H_FdZ8=
+    expected-actions:
+      - type: dex_deposit_liquidity
+        values:
+          tx_hashes:
+            - U7SgKbq0aCZ+918b9KfQ2N7qquhSmWkryxzfpDFTAWg=
+            - AuRK/qfumtRv4bUvX8IDyLiy60tTlFk3wL3WKjHfVGE=
+            - iLgkF06ci7U8ib+Q7s0TFzMliH3iWWAhgzFkX/ZyKHg=
+            - Ow1uDB9Xm7tEUDKGZpbg3O59iVpzAk8JX2rr/d1mOFQ=
+            - FfXL4Y/7L7ZITvpy/KHR5VG8DcDm592i4neShtTT+QE=
+            - CBvmejAP/JDTYJGt7FMubQASxHiju1e0b3QO0pHvsA4=
+            - yRq57bsrpGw/powpkACAcOh21cIOllEO9+vzF0AMqAw=
+            - qN8aE/x9eM1vMLFbOD1+3U1B8nxEXJ1YLBsmAWm7blI=
+            - XwhfLzqBkSvRwjxD5UMP7VCsReVyw+HxIAfrR0xXFJE=
+            - V52Kovz4VKpc0E4sXORGz+PwmG/u6OSx8NOTh3cAwcM=
+            - HQNH8oH9RBhYqNgDqBWN0Q1BEOa62qVY48Ly7nLIlnk=
+            - 6NjGiZW0txORCCgGd5H9ca8vwx+r1OCSDG+YqrlWgT4=
+            - KnOR7XyrWBCGVqACRR3uSWJaP5Tbbu5zUsExXc6vjB4=
+          success: true
+          source: 0:4CDC22F66CEEF932A444A90759A827EB7725F304B8B884688D4B2AFEC6AB6AFB
+          destination: 0:A3F447255563B63330ADCAD5A9AF9B12C813018BDFADBCFA9FEF6EA5EB178873 # pool
+          dex_deposit_liquidity_data:
+            dex: stonfi_v2
+            asset1: null
+            amount1: 2000000000
+            asset2: 0:483C141DE9EDEE0594B62A66237A7EDCB498A8BDB72A1F5BFCCE5FB0CE1D32CA
+            amount2: 3000000000000000
+            user_jetton_wallet_1: null
+            user_jetton_wallet_2: 0:718E05709FA45ED50D7ECEB5FDE8F6F2EDA6F5667C64F68C5AA0A118FED11FF6
+            lp_tokens_minted: 2449489741782
+
+  Stonfi v2 provide liquidity refunded:
+    trace-id: HkMUVGJ6B_nXaVNTDrwkgseWn7pZQDpH6bx2MSSa8Iw=
+    expected-actions:
+      - type: dex_deposit_liquidity
+        values:
+          success: false
+          source: 0:B9CF26B7C8AD4C579E28FFE0B122F8868760667CD77A304714B67F776D2400E0
+          destination: 0:BE60F4C48A0F66479D67970D2CCCB69A82BAE86B8982D706269A73ABA7EACACE # pool
+          dex_deposit_liquidity_data:
+            dex: stonfi_v2
+            asset1: 0:4A31F8D7FDAFDDB0E2E6FA3BB1C95672B453FBFCA2A7CC6BFA274D6419CEF681
+            amount1: 20916699949
+            asset2: null
+            amount2: null
+            user_jetton_wallet_1: 0:4A740789DA8148E0A1E12F13D23F1B41F06B31FB498056AD285DB1744F072317
+            user_jetton_wallet_2: null
+            lp_tokens_minted: null

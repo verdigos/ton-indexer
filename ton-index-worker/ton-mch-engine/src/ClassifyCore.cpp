@@ -370,9 +370,6 @@ void post_process_dedust_v2_liquidity(std::vector<Block *> &blocks,
   }
 }
 
-// Stonfi v2 liquidity pairing. ZERO corpus coverage: the `< 2 legs` guard
-// returns immediately for every trace. KEEP; exercising it needs a 2-leg
-// fixture the corpus does not have yet.
 bool is_stonfi_v2_leg(const Block *b) {
   if (b->btype != mch::btype::kDexDepositLiquidity) return false;
   Value dex = pp_field(b->data, "dex");
@@ -411,53 +408,52 @@ void stonfi_v2_data_merge(Block *final_b, Block *partial) {
     set("lp_tokens_minted", pp_field(partial->data, "lp_tokens_minted"));
   }
 }
+// One provide sends two legs from the same parent block to the same pool, and
+// only the leg that reaches the pool callback is final. Any other grouping, such
+// as one message providing to several pools, keeps each leg as its own row.
 void post_process_stonfi_v2_liquidity(std::vector<Block *> &blocks, BlockArena &arena,
                                       std::set<Block *> &removed) {
-  std::vector<Block *> deposits;
+  std::vector<std::vector<Block *>> groups;
   for (Block *b : blocks) {
-    if (is_stonfi_v2_leg(b)) deposits.push_back(b);
+    if (!is_stonfi_v2_leg(b) || b->previous_block == nullptr) continue;
+    Value sender = pp_field(b->data, "sender"), pool = pp_field(b->data, "pool");
+    auto same_provide = [&](const std::vector<Block *> &g) {
+      return g[0]->previous_block == b->previous_block &&
+             pp_eq(pp_field(g[0]->data, "sender"), sender) && pp_eq(pp_field(g[0]->data, "pool"), pool);
+    };
+    auto it = std::find_if(groups.begin(), groups.end(), same_provide);
+    if (it == groups.end()) {
+      groups.push_back({b});
+    } else {
+      it->push_back(b);
+    }
   }
-  if (deposits.size() < 2) return;  // corpus always returns here
-  std::stable_sort(deposits.begin(), deposits.end(), [](const Block *a, const Block *b) {
-    return stonfi_v2_fire_order(a) < stonfi_v2_fire_order(b);
-  });
-  std::vector<Block *> alive;
-  for (Block *b : deposits) {
-    Block *a = nullptr;
-    for (Block *cand : alive) {
-      if (cand->previous_block != nullptr && cand->previous_block == b->previous_block) a = cand;
+  auto is_final = [](const Block *b) {
+    return !pp_field(b->data, "lp_tokens_minted").is_null() || b->failed;
+  };
+  for (std::vector<Block *> &g : groups) {
+    if (g.size() != 2 || is_final(g[0]) == is_final(g[1])) continue;
+    // The leg that fired later absorbs the earlier one.
+    if (stonfi_v2_fire_order(g[1]) < stonfi_v2_fire_order(g[0])) std::swap(g[0], g[1]);
+    Block *a = g[0], *b = g[1];
+    Block *proxied = a->previous_block;
+    Block *in_transfer = stonfi_v2_leg_head(b, proxied);
+    Block *proxy = arena.make(mch::btype::kEmpty);
+    if (in_transfer != nullptr) {
+      proxied->insert_between({a, in_transfer}, proxy);
     }
-    if (a != nullptr) {
-      Value as = pp_field(a->data, "sender"), bs = pp_field(b->data, "sender");
-      Value ap = pp_field(a->data, "pool"), bp = pp_field(b->data, "pool");
-      Value al = pp_field(a->data, "lp_tokens_minted"), bl = pp_field(b->data, "lp_tokens_minted");
-      Block *proxied = a->previous_block;
-      if (pp_eq(as, bs) && pp_eq(ap, bp) && !pp_eq(al, bl)) {
-        Block *in_transfer = stonfi_v2_leg_head(b, proxied);
-        Block *proxy = arena.make(mch::btype::kEmpty);
-        if (proxied != nullptr && in_transfer != nullptr) {
-          proxied->insert_between({a, in_transfer}, proxy);
-        }
-        b->children_blocks.push_back(a);
-        b->children_blocks.push_back(proxy);
-        a->parent = b;
-        proxy->parent = b;
-        for (const EventNode *n : a->event_nodes) b->event_nodes.push_back(n);
-        b->calculate_min_max_lt();
-        stonfi_v2_data_merge(b, a);
-      } else {
-        b->children_blocks.push_back(a);
-        if (proxied != nullptr) b->children_blocks.push_back(proxied);
-        a->parent = b;
-        if (proxied != nullptr) proxied->parent = b;
-        for (const EventNode *n : a->event_nodes) b->event_nodes.push_back(n);
-        b->calculate_min_max_lt();
-      }
-      blocks.erase(std::remove(blocks.begin(), blocks.end(), a), blocks.end());
-      alive.erase(std::remove(alive.begin(), alive.end(), a), alive.end());
-      removed.insert(a);
-    }
-    alive.push_back(b);
+    b->children_blocks.push_back(a);
+    b->children_blocks.push_back(proxy);
+    a->parent = b;
+    proxy->parent = b;
+    for (const EventNode *n : a->event_nodes) b->event_nodes.push_back(n);
+    // The proxy is now the earliest merged block, and it has no event node.
+    b->initiating_event_node = nullptr;
+    b->calculate_min_max_lt();
+    stonfi_v2_data_merge(b, a);
+    b->failed |= a->failed;
+    blocks.erase(std::remove(blocks.begin(), blocks.end(), a), blocks.end());
+    removed.insert(a);
   }
 }
 
