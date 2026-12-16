@@ -135,6 +135,19 @@ std::unique_ptr<Message> parse_message(const msgpack::object &m) {
   const auto *extra = map_get(m, "value_extra_currencies");
   msg->has_extra_currencies =
       !is_nil(extra) && extra->type == msgpack::type::MAP && extra->via.map.size > 0;
+  if (msg->has_extra_currencies) {
+    for (std::uint32_t i = 0; i < extra->via.map.size; ++i) {
+      const auto &kv = extra->via.map.ptr[i];
+      const auto id = kv.key.type == msgpack::type::POSITIVE_INTEGER
+                          ? static_cast<std::uint32_t>(kv.key.via.u64)
+                          : static_cast<std::uint32_t>(std::stoul(as_str(kv.key)));
+      std::string amount = kv.val.type == msgpack::type::POSITIVE_INTEGER
+                               ? std::to_string(kv.val.via.u64)
+                               : kv.val.type == msgpack::type::NEGATIVE_INTEGER
+                                     ? std::to_string(kv.val.via.i64) : as_str(kv.val);
+      msg->extra_currencies.emplace(id, std::move(amount));
+    }
+  }
   const auto *content = map_get(m, "message_content");
   if (!is_nil(content)) {
     MsgContent c;
@@ -155,7 +168,7 @@ std::unique_ptr<Message> parse_message(const msgpack::object &m) {
 }
 
 // Generic msgpack -> Value for the `interfaces` section (schema note in
-// TraceLoader.h). u64 values above int64 range widen through RefInt256.
+// TraceModel.h). u64 values above int64 range widen through RefInt256.
 Value msgpack_to_value(const msgpack::object &o) {
   switch (o.type) {
     case msgpack::type::NIL:
@@ -227,6 +240,7 @@ std::unique_ptr<Transaction> parse_transaction(const msgpack::object &t) {
   tx->descr = get_str(t, "descr");
   tx->orig_status = get_str(t, "orig_status");
   tx->end_status = get_str(t, "end_status");
+  tx->state_hash_before = get_str(t, "account_state_hash_before");
   tx->skipped_reason = get_opt_str(t, "skipped_reason");
   tx->compute_exit_code = get_opt_i64(t, "compute_exit_code");
   tx->aborted = get_bool(t, "aborted");
@@ -276,7 +290,9 @@ td::Result<Trace> load_trace(const std::string &path) {
   }
   for (auto &tx : trace.transactions) {
     if (!is_nil(trace_obj)) {
-      tx->network_global_id = get_opt_i64(*trace_obj, "network_global_id");
+      if (auto nid = get_opt_i64(*trace_obj, "network_global_id")) {
+        tx->network_global_id = static_cast<std::int32_t>(*nid);
+      }
     }
     for (auto &m : tx->messages) {
       m->tx = tx.get();
@@ -291,6 +307,26 @@ td::Result<Trace> load_trace(const std::string &path) {
       }
       trace.interfaces.emplace(std::string(kv.key.via.str.ptr, kv.key.via.str.size),
                                msgpack_to_value(kv.val));
+    }
+  }
+  if (const auto *hashes = map_get(root, "code_hashes");
+      !is_nil(hashes) && hashes->type == msgpack::type::MAP) {
+    for (std::uint32_t i = 0; i < hashes->via.map.size; i++) {
+      const auto &kv = hashes->via.map.ptr[i];
+      if (kv.key.type == msgpack::type::STR && kv.val.type == msgpack::type::STR) {
+        trace.code_hashes.emplace(std::string(kv.key.via.str.ptr, kv.key.via.str.size),
+                                 msgpack_to_value(kv.val));
+      }
+    }
+  }
+  if (const auto *states = map_get(root, "account_states");
+      !is_nil(states) && states->type == msgpack::type::MAP) {
+    for (std::uint32_t i = 0; i < states->via.map.size; i++) {
+      const auto &kv = states->via.map.ptr[i];
+      if (kv.key.type == msgpack::type::STR && kv.val.type == msgpack::type::STR) {
+        trace.account_states.emplace(std::string(kv.key.via.str.ptr, kv.key.via.str.size),
+                                     msgpack_to_value(kv.val));
+      }
     }
   }
   return trace;

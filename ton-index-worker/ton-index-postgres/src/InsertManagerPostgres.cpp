@@ -1,7 +1,10 @@
 #include "td/utils/JsonBuilder.h"
 #include "td/utils/crypto.h"
+#include "td/utils/base64.h"
 #include "td/utils/misc.h"
 #include "InsertManagerPostgres.h"
+#include "CreatePqKeys.h"
+#include "ClassifierWriter.h"
 #include "GramstatPostgres.h"
 #include "TokenStatesPostgres.h"
 #include "ValidatorRoundResultsPostgres.h"
@@ -16,6 +19,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <sstream>
 #include <string_view>
@@ -138,6 +142,8 @@ private:
   bool kvrocks_skip_current_tables_;
   bool collect_gramstat_;
   bool with_copy_{true};
+  bool raw_committed_{false};
+  bool classification_retried_{false};
   bool is_leader_{false};
   std::optional<LeaderHeartbeatGuard> leader_heartbeat_guard_;
   std::shared_ptr<PreparedBatchPostgres> prepared_batch_;
@@ -189,6 +195,10 @@ private:
                                               td::Result<std::shared_ptr<LatestAccountStatesChunkPreparedResult>> result);
   void maybe_commit_prepared_batch();
   void commit_prepared_batch();
+  std::vector<mch::LiveBlockWrite> collect_classifications() const;
+  bool batch_raw_inserted(pqxx::dbtransaction &txn) const;
+  bool write_classifications(pqxx::connection &c, const std::vector<mch::LiveBlockWrite> &classifications,
+                             bool retry_only = false);
   void reset_prepare_state(bool keep_prepared_batch = false);
   void acquire_leader_heartbeat();
   void release_leader_heartbeat();
@@ -475,6 +485,7 @@ struct PreparedNftItemRow {
 struct PreparedDnsEntryRow {
   block::StdAddress nft_item_address;
   std::optional<block::StdAddress> nft_item_owner;
+  std::optional<block::StdAddress> real_owner;
   std::string domain;
   std::optional<block::StdAddress> dns_next_resolver;
   std::optional<block::StdAddress> dns_wallet;
@@ -488,6 +499,7 @@ struct PreparedDnsEntryRow {
   bool destroyed;
   std::uint32_t source_mc_seqno;
 
+  // Postgres dns_entries has no real_owner column; real_owner is kvrocks-only.
   PREPARED_ROW_AS_TUPLE(nft_item_address, nft_item_owner, domain, dns_next_resolver, dns_wallet,
                         dns_site_adnl, dns_storage_bag_id, max_bid_address, max_bid_amount,
                         auction_end_time, last_fill_up_time, last_transaction_lt, destroyed);
@@ -689,11 +701,11 @@ struct PreparedTelemintRow {
   td::RefInt256 min_bid;
   uint32_t end_time;
   std::optional<block::StdAddress> beneficiary_address;
-  td::RefInt256 initial_min_bid;
-  td::RefInt256 max_bid;
-  td::RefInt256 min_bid_step;
-  uint32_t min_extend_time;
-  uint32_t duration;
+  std::optional<td::RefInt256> initial_min_bid;
+  std::optional<td::RefInt256> max_bid;
+  std::optional<td::RefInt256> min_bid_step;
+  std::optional<uint32_t> min_extend_time;
+  std::optional<uint32_t> duration;
   int royalty_numerator;
   int royalty_denominator;
   block::StdAddress royalty_destination;
@@ -825,6 +837,7 @@ struct PreparedBatchPostgres {
   std::vector<PreparedNftItemRow> nft_items;
   std::vector<PreparedDnsEntryRow> dns_entries;
   std::vector<PreparedDnsWalletWriterRow> dns_wallet_writers;
+  std::vector<kvrocks_state::PreparedDnsAuctionEventRow> dns_auction_events;
   std::vector<PreparedGetgemsSaleRow> getgems_nft_sales;
   std::vector<PreparedGetgemsAuctionRow> getgems_nft_auctions;
   std::vector<PreparedMultisigContractRow> multisig_contracts;
@@ -981,6 +994,7 @@ kvrocks_state::StateBatch make_kvrocks_state_batch(const PreparedBatchPostgres& 
     result.dns_entries.push_back({
       .nft_item_address = row.nft_item_address,
       .nft_item_owner = row.nft_item_owner,
+      .real_owner = row.real_owner,
       .domain = row.domain,
       .dns_next_resolver = row.dns_next_resolver,
       .dns_wallet = row.dns_wallet,
@@ -1007,6 +1021,8 @@ kvrocks_state::StateBatch make_kvrocks_state_batch(const PreparedBatchPostgres& 
       .source_mc_seqno = row.source_mc_seqno,
     });
   }
+
+  result.dns_auction_events = batch.dns_auction_events;
 
   result.getgems_nft_sales.reserve(batch.getgems_nft_sales.size());
   for (const auto& row : batch.getgems_nft_sales) {
@@ -1316,6 +1332,7 @@ PreparedDnsEntryRow make_destroyed_dns_entry_row(const DestroyedAccountState& st
   return {
     .nft_item_address = state.address,
     .nft_item_owner = std::nullopt,
+    .real_owner = std::nullopt,
     .domain = "",
     .dns_next_resolver = std::nullopt,
     .dns_wallet = std::nullopt,
@@ -1495,11 +1512,11 @@ PreparedTelemintRow make_destroyed_telemint_row(const DestroyedAccountState& sta
     .min_bid = zero_refint(),
     .end_time = 0,
     .beneficiary_address = std::nullopt,
-    .initial_min_bid = zero_refint(),
-    .max_bid = zero_refint(),
-    .min_bid_step = zero_refint(),
-    .min_extend_time = 0,
-    .duration = 0,
+    .initial_min_bid = std::nullopt,
+    .max_bid = std::nullopt,
+    .min_bid_step = std::nullopt,
+    .min_extend_time = std::nullopt,
+    .duration = std::nullopt,
     .royalty_numerator = 0,
     .royalty_denominator = 0,
     .royalty_destination = state.address,
@@ -1773,6 +1790,32 @@ void collect_and_prepare_batch_rows(const std::vector<InsertTaskStruct>& insert_
     for (const auto& [_, row_ptr] : ordered_dns_wallet_writers) {
       prepared_batch.dns_wallet_writers.push_back(*row_ptr);
     }
+  }
+
+  {
+    std::unordered_map<td::Bits256, kvrocks_state::PreparedDnsAuctionEventRow> dns_auction_events;
+    for (const auto& task : insert_tasks) {
+      for (const auto& event : task.parsed_block_->get_events<schema::DnsAuctionEvent>()) {
+        dns_auction_events.try_emplace(event.transaction_hash, kvrocks_state::PreparedDnsAuctionEventRow{
+          .tx_hash = event.transaction_hash,
+          .tx_lt = event.transaction_lt,
+          .utime = event.transaction_now,
+          .nft_item_address = event.nft_item_address,
+          .claim = event.claim,
+          .release = event.release,
+          .bid = event.bid,
+          .source_mc_seqno = task.mc_seqno_,
+        });
+      }
+    }
+    prepared_batch.dns_auction_events.reserve(dns_auction_events.size());
+    for (auto& [_, row] : dns_auction_events) {
+      prepared_batch.dns_auction_events.push_back(std::move(row));
+    }
+    std::sort(prepared_batch.dns_auction_events.begin(), prepared_batch.dns_auction_events.end(),
+              [](const auto& a, const auto& b) {
+                return std::tie(a.tx_lt, a.tx_hash) < std::tie(b.tx_lt, b.tx_hash);
+              });
   }
 
   {
@@ -2379,6 +2422,7 @@ void collect_and_prepare_batch_rows(const std::vector<InsertTaskStruct>& insert_
         prepared_batch.dns_entries.push_back(PreparedDnsEntryRow{
           .nft_item_address = nft_item.address,
           .nft_item_owner = nft_item.owner_address,
+          .real_owner = real_owner,
           .domain = nft_item.dns_entry->domain,
           .dns_next_resolver = nft_item.dns_entry->next_resolver,
           .dns_wallet = nft_item.dns_entry->wallet,
@@ -2848,33 +2892,60 @@ void InsertBatchPostgres::alarm() {
   do_insert();
 }
 
-void InsertBatchPostgres::ensure_inserted() {
+std::vector<mch::LiveBlockWrite> InsertBatchPostgres::collect_classifications() const {
+  std::vector<mch::LiveBlockWrite> classifications;
+  for (const auto &task : insert_tasks_) {
+    if (task.parsed_block_->classification_) {
+      classifications.push_back({task.mc_seqno_, task.parsed_block_->classification_.get()});
+    }
+  }
+  std::stable_sort(classifications.begin(), classifications.end(), [](const auto &a, const auto &b) {
+    return a.mc_seqno < b.mc_seqno;
+  });
+  return classifications;
+}
+
+bool InsertBatchPostgres::batch_raw_inserted(pqxx::dbtransaction &txn) const {
   std::string seqnos = "(";
-  for(auto& task : insert_tasks_) {
-    auto mc_seqno = task.mc_seqno_;
+  for (const auto &task : insert_tasks_) {
     if (seqnos.size() > 1) {
       seqnos += ", ";
     }
-    seqnos += std::to_string(mc_seqno);
+    seqnos += std::to_string(task.mc_seqno_);
   }
   seqnos += ")";
   auto query = "select count(*) from blocks where workchain = -1 and seqno in " + seqnos +
                gramstat::postgres::completed_block_condition(collect_gramstat_) + ";";
+  auto [inserted_cnt] = txn.query1<int>(query);
+  return inserted_cnt == static_cast<int>(insert_tasks_.size());
+}
+
+void InsertBatchPostgres::ensure_inserted() {
   try {
     td::Timer timer;
     pqxx::connection c(connection_string_);
     pqxx::work txn(c);
-    auto [inserted_cnt] = txn.query1<int>(query);
-    if (inserted_cnt != insert_tasks_.size()) {
+    if (!batch_raw_inserted(txn)) {
       alarm_timestamp() = td::Timestamp::in(1.0);
-    } else {
-      reset_prepare_state();
-      for(auto& task : insert_tasks_) {
-        task.promise_.set_result(get_insert_result());
-      }
-      promise_.set_result(get_insert_result());
-      stop();
+      return;
     }
+    std::vector<std::uint32_t> classified_seqnos;
+    for (const auto &task : insert_tasks_) {
+      if (task.parsed_block_->classification_) {
+        classified_seqnos.push_back(task.mc_seqno_);
+      }
+    }
+    // Wait while the leader's classification transaction can still commit or its lease can expire.
+    if (!classified_seqnos.empty() && mch::has_fresh_pending_blocks(txn, classified_seqnos)) {
+      alarm_timestamp() = td::Timestamp::in(1.0);
+      return;
+    }
+    reset_prepare_state();
+    for (auto &task : insert_tasks_) {
+      task.promise_.set_result(get_insert_result());
+    }
+    promise_.set_result(get_insert_result());
+    stop();
   } catch (const std::exception &e) {
     LOG(ERROR) << "Error ensuring that leader inserted blocks batch: " << e.what();
     alarm_timestamp() = td::Timestamp::in(1.0);
@@ -2963,6 +3034,27 @@ void InsertBatchPostgres::do_insert() {
       acquire_leader_heartbeat();
     } else {
       is_leader_ = true;
+    }
+    if (raw_committed_) {
+      bool raw_present = false;
+      {
+        pqxx::read_transaction check_txn(c);
+        raw_present = batch_raw_inserted(check_txn);
+      }
+      if (raw_present) {
+        SCOPE_EXIT {
+          release_leader_heartbeat();
+        };
+        write_classifications(c, collect_classifications(), true);
+        for (auto &task : insert_tasks_) {
+          task.promise_.set_result(get_insert_result());
+        }
+        promise_.set_result(get_insert_result());
+        stop();
+        return;
+      }
+      // Promoted primary lacks the committed raw batch; re-insert it before classifying.
+      raw_committed_ = false;
     }
     ensure_batch_partitions(c);
 
@@ -3124,6 +3216,7 @@ void InsertBatchPostgres::commit_prepared_batch() {
 
   td::Timer data_timer;
   pqxx::work txn(c);
+  auto classifications = collect_classifications();
   if (disable_progress_advance_) {
     txn.exec0("SET LOCAL ton_indexer.advance_progress = 'off'");
   }
@@ -3181,28 +3274,102 @@ void InsertBatchPostgres::commit_prepared_batch() {
   }
   states_timer.pause();
 
+  if (!classifications.empty()) {
+    // Record pending rows with the raw commit so a crash before the classification transaction leaves no silent gap.
+    std::vector<std::uint32_t> pending_seqnos;
+    pending_seqnos.reserve(classifications.size());
+    for (const auto &block : classifications) pending_seqnos.push_back(block.mc_seqno);
+    mch::record_pending_blocks(txn, pending_seqnos);
+  }
+
   commit_timer.resume();
   if (!no_leader_) {
     ensure_still_leader(txn, worker_id_);
   }
   txn.commit();
   commit_timer.pause();
+  raw_committed_ = true;
+  reset_prepare_state();
 
   advance_progress_after_commit(c);
   publish_split_after_commit(c);
   drop_old_partitions_after_commit(c);
-
-  for (auto& task : insert_tasks_) {
-    task.promise_.set_result(get_insert_result());
-  }
-  promise_.set_result(get_insert_result());
 
   g_statistics.record_time(INSERT_BATCH_CONNECT, connect_timer.elapsed() * 1e3);
   g_statistics.record_time(INSERT_BATCH_EXEC_DATA, data_timer.elapsed() * 1e3);
   g_statistics.record_time(INSERT_BATCH_EXEC_STATES, states_timer.elapsed() * 1e3);
   g_statistics.record_time(INSERT_BATCH_COMMIT, commit_timer.elapsed() * 1e3);
 
+  // Commit classifications before acknowledging tasks so bounded runs do not exit mid-write.
+  if (write_classifications(c, classifications)) {
+    alarm_timestamp() = td::Timestamp::in(1.0);
+    return;
+  }
+
+  for (auto& task : insert_tasks_) {
+    task.promise_.set_result(get_insert_result());
+  }
+  promise_.set_result(get_insert_result());
+
   stop();
+}
+
+namespace {
+constexpr auto kClassificationStatementTimeout = "SET LOCAL statement_timeout = '30s'";
+constexpr auto kClassificationLockTimeout = "SET LOCAL lock_timeout = '10s'";
+}  // namespace
+
+bool InsertBatchPostgres::write_classifications(pqxx::connection &c,
+    const std::vector<mch::LiveBlockWrite> &classifications, bool retry_only) {
+  if (classifications.empty()) return false;
+  td::Timer classify_timer;
+  bool retry = false;
+  bool checking_leader = false;
+  try {
+    pqxx::work txn(c);
+    txn.exec(kClassificationStatementTimeout);
+    txn.exec(kClassificationLockTimeout);
+    mch::ClassifierWriterStats st;
+    mch::classify_live_batch(txn, classifications, st, {.only_pending = retry_only});
+    if (!no_leader_) {
+      checking_leader = true;
+      ensure_still_leader(txn, worker_id_);
+      checking_leader = false;
+    }
+    txn.commit();
+    LOG(INFO) << "Classification batch: blocks_written=" << st.blocks_written
+              << " blocks_already_marked=" << st.blocks_already_marked
+              << " rows=" << st.rows << " account_rows=" << st.account_rows
+              << " failed_traces=" << st.failed_traces << " rejected=" << st.rejected_traces
+              << " blocks_unmarked=" << st.blocks_unmarked << " rescue_unset=" << st.rescue_unset
+              << " rescue_rejected=" << st.rescue_rejected;
+  } catch (...) {
+    const auto err = std::current_exception();
+    const bool conn_err = mch::is_connection_error(err);
+    std::string what = "unknown exception";
+    try {
+      std::rethrow_exception(err);
+    } catch (const std::exception &e) {
+      what = e.what();
+    } catch (...) {
+    }
+    if (checking_leader && !conn_err) {
+      is_leader_ = false;
+    }
+    if (conn_err && !classification_retried_) {
+      classification_retried_ = true;
+      retry = true;
+      LOG(WARNING) << "Classification connection lost, retrying once: seqnos="
+                   << classifications.front().mc_seqno << ".." << classifications.back().mc_seqno
+                   << " count=" << classifications.size() << " " << what;
+    } else {
+      LOG(ERROR) << "Classification write failed: seqnos=" << classifications.front().mc_seqno
+                 << ".." << classifications.back().mc_seqno << " count=" << classifications.size()
+                 << " " << what;
+    }
+  }
+  g_statistics.record_time(INSERT_BATCH_CLASSIFY, classify_timer.elapsed() * 1e3);
+  return retry;
 }
 
 void InsertBatchPostgres::insert_kvrocks() {
@@ -3234,6 +3401,11 @@ void InsertBatchPostgres::insert_kvrocks() {
     writer.write();
     exec_elapsed_millis = script_load_timer.elapsed() * 1e3 + writer.exec_elapsed_millis();
   }
+  // Repair reads kvrocks after this batch's writes so parallel item and sale batches see each other.
+  td::Timer repair_timer;
+  kvrocks_state::repair_nft_real_owners_with_script_reload(*kvrocks_, kvrocks_batch);
+  repair_timer.pause();
+  exec_elapsed_millis += repair_timer.elapsed() * 1e3;
   claim_kvrocks_written_ranges();
   kvrocks_timer.pause();
 
@@ -3671,6 +3843,14 @@ void InsertBatchPostgres::insert_transactions(pqxx::work &txn, bool with_copy) {
 }
 
 void InsertBatchPostgres::insert_messages(pqxx::work &txn, bool with_copy) {
+  // Only a committed outgoing message publishes keys. Buffer this sparse
+  // projection until the messages COPY stream has closed on the same txn.
+  struct Publication {
+    const schema::Message& msg;
+    std::uint32_t mc_seqno;
+    create_pq_keys::Commitments keys;
+  };
+  std::vector<Publication> publications;
   std::initializer_list<std::string_view> columns = {"tx_hash", "tx_lt", "mc_seqno", "msg_hash", "direction", "trace_id", "source", "destination",
                                                 "value", "value_extra_currencies", "fwd_fee", "ihr_fee", "extra_flags", "created_lt", "created_at",
                                                 "opcode", "ihr_disabled", "bounce", "bounced", "import_fee", "body_hash", "init_state_hash", "msg_hash_norm"};
@@ -3728,11 +3908,31 @@ void InsertBatchPostgres::insert_messages(pqxx::work &txn, bool with_copy) {
         }
         for (const auto& msg : transaction.out_msgs) {
           store_message(transaction, msg, "out");
+          if (msg.opcode == create_pq_keys::opcode && msg.bounced == false &&
+              msg.source && msg.source == msg.destination && msg.created_at && msg.created_lt) {
+            auto keys = create_pq_keys::parse(msg.body);
+            if (keys.is_ok() && keys.ok().wallet == *msg.source && keys.ok().network_global_id == blk.global_id) {
+              publications.push_back({msg, transaction.mc_seqno, keys.move_as_ok()});
+            }
+          }
         }
       }
     }
   }
   stream.finish();
+  if (!publications.empty()) {
+    std::initializer_list<std::string_view> fields = {
+        "msg_hash", "wallet", "network_global_id", "created_at", "created_lt", "mc_seqno",
+        "ml_dsa_44_hash", "slh_dsa_sha2_192s_hash"};
+    PopulateTableStream keys_stream(txn, "pq_key_publications", fields, 1000, false);
+    keys_stream.setConflictDoNothing();
+    for (const auto& [msg, mc_seqno, keys] : publications) {
+      keys_stream.insert_row(std::make_tuple(msg.hash, keys.wallet, keys.network_global_id, *msg.created_at,
+                                            *msg.created_lt, mc_seqno, "\\x" + keys.ml_dsa_44_hash,
+                                            "\\x" + keys.slh_dsa_sha2_192s_hash));
+    }
+    keys_stream.finish();
+  }
 }
 
 void InsertBatchPostgres::insert_message_contents(pqxx::work &txn) {
@@ -4512,8 +4712,8 @@ void InsertManagerPostgres::start_up() {
     std::_Exit(2);
   }
   if (*db_version != latest_version) {
-    LOG(ERROR) << "Database version mismatch: expected " << latest_version.str() << ", got " << db_version->str();
-    LOG(ERROR) << "Run `ton-index-postgres-migrate` to update the database schema";
+    LOG(ERROR) << "database version " << db_version->str() << ", writer requires "
+               << latest_version.str();
     std::_Exit(2);
   }
 
@@ -4746,6 +4946,16 @@ void InsertManagerPostgres::get_resume_seqno(td::Promise<InsertManagerInterface:
     finalized_seqno = advanced[0][0].as<std::int32_t>();
     txn.commit();
 
+    std::optional<std::uint32_t> pending_write_seqno;
+    if (finalized_seqno >= first_indexable_mc_seqno) {
+      const auto floor_seqno = static_cast<std::uint32_t>(
+          initialized_from_cli ? initial_from_seqno : first_indexable_mc_seqno);
+      const auto max_seqno = static_cast<std::uint32_t>(finalized_seqno);
+      const auto min_seqno = std::max(floor_seqno, max_seqno > 10000 ? max_seqno - 10000 : floor_seqno);
+      pqxx::read_transaction pending_txn(c);
+      pending_write_seqno = mch::find_recent_pending_seqno(pending_txn, min_seqno, max_seqno);
+    }
+
     const auto pg_resume_seqno = finalized_seqno < first_indexable_mc_seqno
         ? static_cast<std::uint32_t>(first_indexable_mc_seqno)
         : static_cast<std::uint32_t>(finalized_seqno + 1);
@@ -4767,8 +4977,10 @@ void InsertManagerPostgres::get_resume_seqno(td::Promise<InsertManagerInterface:
     // Kvrocks projection. Replayed blocks are idempotent on both sides.
     auto resume_seqno = pg_resume_seqno;
     bool kvrocks_rewind = false;
+    std::optional<std::uint32_t> kvrocks_next_seqno;
     auto watermark = ensure_kvrocks_progress_initialized(finalized_seqno);
     if (watermark.has_value()) {
+      kvrocks_next_seqno = static_cast<std::uint32_t>(*watermark + 1);
       const auto floor_seqno = static_cast<std::int64_t>(initialized_from_cli ? initial_from_seqno
                                                                               : first_indexable_mc_seqno);
       auto kvrocks_resume_seqno = *watermark + 1;
@@ -4792,8 +5004,54 @@ void InsertManagerPostgres::get_resume_seqno(td::Promise<InsertManagerInterface:
 
     const auto starts_exactly_from_cli =
         initialized_from_cli && finalized_seqno == finalized_before_fast_forward && !kvrocks_rewind;
-    promise.set_result(InsertManagerInterface::ResumeState{resume_seqno, starts_exactly_from_cli});
+    promise.set_result(InsertManagerInterface::ResumeState{resume_seqno, starts_exactly_from_cli,
+                                                         pg_resume_seqno, kvrocks_next_seqno,
+                                                         pending_write_seqno});
   } catch (const std::exception &e) {
     promise.set_error(td::Status::Error(ErrorCode::DB_ERROR, PSLICE() << "Error reading resume state: " << e.what()));
   }
+}
+
+void InsertManagerPostgres::get_trace_inventory(std::uint32_t from_seqno, std::uint32_t to_seqno,
+                                               td::Promise<std::vector<TraceInventoryRow>> promise) {
+  try {
+    pqxx::connection c(credential_.get_connection_string());
+    promise.set_result(read_trace_inventory(c, from_seqno, to_seqno));
+  } catch (const std::exception& e) {
+    promise.set_error(td::Status::Error(ErrorCode::DB_ERROR, PSLICE() << "Error reading trace inventory: " << e.what()));
+  }
+}
+
+void InsertManagerPostgres::get_partitioned_seqno_bounds(
+    td::Promise<std::pair<std::uint32_t, std::uint32_t>> promise) {
+  try {
+    pqxx::connection c(credential_.get_connection_string());
+    promise.set_result(PartitionManagerPostgres::get_action_seqno_bounds(c));
+  } catch (const std::exception& e) {
+    promise.set_error(td::Status::Error(ErrorCode::DB_ERROR, PSLICE() << "Error reading actions partition bounds: " << e.what()));
+  }
+}
+
+std::vector<InsertManagerInterface::TraceInventoryRow> InsertManagerPostgres::read_trace_inventory(
+    pqxx::connection &c, std::uint32_t from_seqno, std::uint32_t to_seqno) {
+  pqxx::read_transaction txn(c);
+  const auto rows = txn.exec(
+      "SELECT trace_id, mc_seqno_start, mc_seqno_end, nodes_ FROM traces "
+      "WHERE mc_seqno_end BETWEEN $1 AND $2 AND state = 'complete'",
+      pqxx::params{from_seqno, to_seqno});
+  std::vector<TraceInventoryRow> inventory;
+  inventory.reserve(rows.size());
+  for (const auto& row : rows) {
+    auto decoded = td::base64_decode(row[0].as<std::string>());
+    if (decoded.is_error() || decoded.ok().size() != 32) {
+      throw std::runtime_error("Invalid trace_id in trace inventory");
+    }
+    TraceInventoryRow trace;
+    trace.trace_id.as_slice().copy_from(td::Slice(decoded.ok()));
+    trace.mc_seqno_start = row[1].as<std::uint32_t>();
+    trace.mc_seqno_end = row[2].as<std::uint32_t>();
+    trace.nodes = row[3].as<std::uint32_t>();
+    inventory.push_back(std::move(trace));
+  }
+  return inventory;
 }
